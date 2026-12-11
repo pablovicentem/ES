@@ -157,199 +157,331 @@
     ev.ok = ev.status != null ? (ev.status < 400 && SEV_RANK[ev.sev] < 3) : SEV_RANK[ev.sev] < 3;
   }
 
-  // ---------- device keys & flows ----------
+  // ---------- labels (shared by UI and compact events) ----------
+  function reqLabel(ev) {
+    if (ev.eapReq) return `EAP ${ev.eapReq.subtypeName || ev.eapReq.typeName || ev.eapReq.codeName || '?'}`;
+    if (ev.apple && ev.apple.action) return `Apple · ${ev.apple.action}`;
+    if (ev.operation) return ev.operation + (ev.operationType ? ` (${S.OPERATION_TYPE[ev.operationType] || ev.operationType})` : '');
+    if (ev.apps.length) return `Config ${ev.apps.join(' + ')}${ev.query.vers !== undefined ? ' · vers=' + ev.query.vers : ''}`;
+    return `${ev.method || '?'} ${ev.path || ''}`;
+  }
+  function reqSub(ev) {
+    const auth = ev.query.EAP_ID ? 'EAP_ID' : ev.query.token ? 'token' : ev.query.temporary_token ? 'temp-token' : '';
+    return `${ev.method || ''} ${(ev.path || '').slice(0, 40)}${auth ? ' · ' + auth : ''}`;
+  }
+  function respLabel(ev) {
+    const parts = [];
+    if (ev.status != null) parts.push(String(ev.status));
+    if (ev.eapResp) parts.push(`EAP ${ev.eapResp.subtypeName || ev.eapResp.codeName || '?'}`);
+    if (ev.apple && ev.apple.status != null) parts.push(`status ${ev.apple.status}`);
+    if (ev.config) {
+      if (ev.config.token) parts.push('TOKEN');
+      for (const a of ev.config.applications.slice(0, 3)) {
+        const p = a.params;
+        const key = ['SubscriptionResult', 'CompanionAppEligibility', 'PrimaryAppEligibility', 'ServiceStatus', 'EntitlementStatus', 'OperationResult'].find((k) => p[k] !== undefined);
+        if (key) parts.push(`${a.AppID} ${(S.STATUS_MAPS[key][p[key]] || [p[key]])[0]}`);
+      }
+      if (ev.config.vers !== undefined && +ev.config.vers <= 0) parts.push('vers=' + ev.config.vers);
+    }
+    if (!parts.length) parts.push('sin respuesta');
+    return parts.join(' · ');
+  }
+
+  // ---------- PII masking (UI + exports) ----------
+  function mask(v, on) {
+    if (v == null || v === '') return v;
+    const s = String(v);
+    if (on === false) return s;
+    if (s.length <= 6) return '•••' + s.slice(-1);
+    const keep = Math.min(5, Math.ceil(s.length / 4));
+    return s.slice(0, keep) + '•'.repeat(Math.min(10, s.length - keep - 3)) + s.slice(-3);
+  }
+
+  // ---------- compact events ----------
+  const SEVS = ['ok', 'info', 'warn', 'err', 'crit'];
+  const NOAPPS = [];
+
+  /** Reduce an analyzed full event to the small record kept in memory. `fid` interns a finding. */
+  function compact(ev, fid) {
+    const q = ev.query, c = ev.config;
+    const apps = c ? c.applications : null;
+    const r = ev.ranges || [];
+    return {
+      id: 0, fi: 0, ln: ev.line || 0,
+      s0: r[0] ? r[0][0] : 0, e0: r[0] ? r[0][1] : 0, s1: r[1] ? r[1][0] : -1, e1: r[1] ? r[1][1] : -1, rx: r.length > 2 ? r.slice(2) : null,
+      ts: ev.ts, st: ev.status, lat: ev.latencyMs, sev: SEV_RANK[ev.sev], ok: !!ev.ok,
+      apps: ev.apps.length ? ev.apps : NOAPPS, inh: false, op: ev.operation, m: ev.method, path: ev.path,
+      ip: ev.clientIp, rid: ev.requestId != null ? String(ev.requestId) : null,
+      imei: ev.imei, imsi: ev.imsi, plmn: ev.plmn, ven: ev.vendor, mdl: ev.model,
+      adev: (ev.apple && ev.apple.deviceId) || null,
+      xid: [q.terminal_eid, q.companion_terminal_id, q.companion_terminal_eid].filter(Boolean).join(' ') || null,
+      eqc: ev.eapReq ? (ev.eapReq.code || 0) : -1, eq: ev.eapReq ? (ev.eapReq.subtype || 0) : -1,
+      erc: ev.eapResp ? (ev.eapResp.code || 0) : -1, er: ev.eapResp ? (ev.eapResp.subtype || 0) : -1,
+      tok: !!(c && c.token), qt: !!q.token, qe: !!q.EAP_ID,
+      aa: (ev.apple && ev.apple.action) || null, as: ev.apple && ev.apple.status != null ? ev.apple.status : null,
+      ca: !!(apps && apps.length),
+      ee: !!(apps && apps.some((a) => statusLabel('EntitlementStatus', a.params.EntitlementStatus ?? 1)[1] === 'err')),
+      el: !!(apps && apps.some((a) => a.params.CompanionAppEligibility !== undefined || a.params.PrimaryAppEligibility !== undefined)),
+      sd: !!(apps && apps.some((a) => a.params.ProfileSmdpAddress)),
+      rl: reqLabel(ev), rs: reqSub(ev), pl: respLabel(ev),
+      f: ev.findings.map(fid), dev: null, fl: 0
+    };
+  }
+
+  const isEap = (e) => e.eqc !== -1 || e.erc !== -1;
+  const hasF = (e, F, re) => { for (const i of e.f) if (re.test(F[i].code)) return true; return false; };
+  const famCache = new Map();
+  function familyOf(apps) {
+    let f = famCache.get(apps);
+    if (f === undefined) { f = apps.length ? S.app(apps[0]).family : 'other'; famCache.set(apps, f); }
+    return f;
+  }
+
+  // ---------- device keys & flows (compact events, sorted by time) ----------
   function assignDevices(events) {
-    const byIp = new Map();
-    const byImsi = new Map();
-    const lastApps = new Map();
-    let last = null;
+    const byIp = new Map(), byImsi = new Map(), lastApps = new Map(), keys = new Map();
+    const K = (p, v) => { const k = p + v; let c = keys.get(k); if (c === undefined) { keys.set(k, k); c = k; } return c; };
+    let lastKey = null, lastTs = null, lastEap = false;
     for (const ev of events) {
-      let key = ev.imei ? 'imei:' + ev.imei : null;
-      if (!key && ev.apple && ev.apple.deviceId) key = 'apple:' + ev.apple.deviceId;
+      if (ev.inh) { ev.apps = NOAPPS; ev.inh = false; }
+      const eap = isEap(ev);
+      let key = ev.imei ? K('imei:', ev.imei) : null;
+      if (!key && ev.adev) key = K('apple:', ev.adev);
       if (!key && ev.imsi && byImsi.has(ev.imsi)) key = byImsi.get(ev.imsi);
-      if (!key && ev.imsi) key = 'imsi:' + ev.imsi;
-      if (!key && ev.clientIp && byIp.has(ev.clientIp)) {
-        const p = byIp.get(ev.clientIp);
+      if (!key && ev.imsi) key = K('imsi:', ev.imsi);
+      if (!key && ev.ip && byIp.has(ev.ip)) {
+        const p = byIp.get(ev.ip);
         if (!ev.ts || !p.ts || ev.ts - p.ts < 120000) key = p.key;
       }
-      if (!key && (ev.eapReq || ev.eapResp) && last && (!ev.ts || !last.ts || ev.ts - last.ts < 60000) && (last.ev.eapReq || last.ev.eapResp)) key = last.key;
-      if (!key) key = ev.clientIp ? 'ip:' + ev.clientIp : 'unknown';
-      ev.device = key;
+      if (!key && eap && lastKey && lastEap && (!ev.ts || !lastTs || ev.ts - lastTs < 60000)) key = lastKey;
+      if (!key) key = ev.ip ? K('ip:', ev.ip) : 'unknown';
+      ev.dev = key;
       // EAP POSTs carry no app parameter: inherit the services of the request that started the exchange
-      if (!ev.apps.length && (ev.eapReq || ev.eapResp) && lastApps.has(key)) {
-        ev.apps = lastApps.get(key).slice();
-      }
+      if (!ev.apps.length && eap && lastApps.has(key)) { ev.apps = lastApps.get(key); ev.inh = true; }
       if (ev.apps.length) lastApps.set(key, ev.apps);
       if (ev.imsi) byImsi.set(ev.imsi, key);
-      if (ev.clientIp) byIp.set(ev.clientIp, { key, ts: ev.ts });
-      last = { key, ts: ev.ts, ev };
+      if (ev.ip) { const o = byIp.get(ev.ip); if (o) { o.key = key; o.ts = ev.ts; } else byIp.set(ev.ip, { key, ts: ev.ts }); }
+      lastKey = key; lastTs = ev.ts; lastEap = eap;
     }
   }
 
-  function buildFlows(events) {
-    const byDev = new Map();
-    for (const ev of events) {
-      if (!byDev.has(ev.device)) byDev.set(ev.device, []);
-      byDev.get(ev.device).push(ev);
+  // Flows reference their events through one shared Int32Array (order[off .. off+n)) to keep
+  // memory flat with millions of flows.
+  function buildFlows(events, F) {
+    let byDev = new Map();
+    for (let i = 0; i < events.length; i++) {
+      const d = events[i].dev;
+      let l = byDev.get(d);
+      if (!l) byDev.set(d, (l = []));
+      l.push(i);
     }
+    const devices = byDev.size;
+    const order = new Int32Array(events.length);
     const flows = [];
+    let pos = 0;
     for (const [device, list] of byDev) {
       let cur = null;
-      for (const ev of list) {
+      for (const i of list) {
+        const ev = events[i];
         if (!cur || (ev.ts && cur.end && ev.ts - cur.end > FLOW_GAP_MS)) {
-          cur = { id: flows.length + 1, device, events: [], start: ev.ts, end: ev.ts };
+          cur = { id: flows.length + 1, device, off: pos, n: 0, start: ev.ts, end: ev.ts };
           flows.push(cur);
         }
-        cur.events.push(ev);
+        order[pos++] = i;
+        cur.n++;
         if (ev.ts) cur.end = ev.ts;
-        ev.flowId = cur.id;
+        ev.fl = cur.id;
       }
     }
-    flows.forEach(analyzeFlow);
-    return flows;
+    byDev = null;
+    const ctx = { events, order, F };
+    for (const f of flows) analyzeFlow(f, flowEvents(ctx, f), F);
+    return { flows, devices, order };
   }
+  function flowEvents(ctx, f, max) {
+    const n = max ? Math.min(max, f.n) : f.n;
+    const out = new Array(n);
+    for (let k = 0; k < n; k++) out[k] = ctx.events[ctx.order[f.off + k]];
+    return out;
+  }
+  const EMPTY_LIST = Object.freeze([]);
+  const appKeys = new Map(), stageKeys = new Map();
+  function internKey(map, key, make) { let v = map.get(key); if (v === undefined) { v = Object.freeze(make()); map.set(key, v); } return v; }
 
-  function analyzeFlow(f) {
-    const evs = f.events;
-    const first = (pred) => evs.find(pred);
-    f.imei = (first((e) => e.imei) || {}).imei || null;
-    f.imsi = (first((e) => e.imsi) || {}).imsi || null;
-    f.vendor = (first((e) => e.vendor) || {}).vendor || null;
-    f.model = (first((e) => e.model) || {}).model || null;
-    f.plmn = (first((e) => e.plmn) || {}).plmn || null;
-    f.apps = [...new Set(evs.flatMap((e) => e.apps))];
-    f.family = f.apps.map((a) => S.app(a).family).sort((a, b) => ['esim', 'apple', 'rcs', 'voice', 'other'].indexOf(a) - ['esim', 'apple', 'rcs', 'voice', 'other'].indexOf(b))[0] || 'other';
-    f.findings = [];
+  const FAM_ORDER = ['esim', 'apple', 'rcs', 'voice', 'other'];
 
-    // Stages for the stepper
+  function analyzeFlow(f, evs, F) {
+    const first = (k) => { for (const e of evs) if (e[k]) return e[k]; return null; };
+    f.imei = first('imei'); f.imsi = first('imsi'); f.vendor = first('ven'); f.model = first('mdl'); f.plmn = first('plmn');
+    const appSet = new Set();
+    for (const e of evs) for (const a of e.apps) appSet.add(a);
+    const appList = [...appSet];
+    f.apps = internKey(appKeys, appList.join(','), () => appList);
+    f.family = f.apps.map((a) => S.app(a).family).sort((a, b) => FAM_ORDER.indexOf(a) - FAM_ORDER.indexOf(b))[0] || 'other';
+    const findings = [];
+
     const stages = { auth: 'idle', config: 'idle', eligibility: 'idle', subscription: 'idle', download: 'idle' };
+    let pendingWhy = null;
     for (const e of evs) {
-      if (e.eapResp || e.eapReq || e.query.token || e.query.EAP_ID || (e.apple && /auth/i.test(e.apple.action || ''))) {
-        if (e.findings.some((x) => /EAP-(AUTH-REJECT|FAILURE|CLIENT-ERROR)/.test(x.code)) || e.status === 403) stages.auth = 'fail';
-        else if (e.config && e.config.token || (e.eapResp && e.eapResp.code === 3) || (e.query.token && e.status === 200) || (e.apple && e.apple.status === 6000)) stages.auth = 'ok';
-        else if (stages.auth !== 'ok') stages.auth = e.status === 511 ? 'fail' : 'run';
+      if (isEap(e) || e.qt || e.qe || /auth/i.test(e.aa || '')) {
+        if (hasF(e, F, /EAP-(AUTH-REJECT|FAILURE|CLIENT-ERROR)/) || e.st === 403) stages.auth = 'fail';
+        else if (e.tok || e.erc === 3 || (e.qt && e.st === 200) || e.as === 6000) stages.auth = 'ok';
+        else if (stages.auth !== 'ok') stages.auth = e.st === 511 ? 'fail' : 'run';
       }
-      if (e.status === 511 && stages.auth === 'ok') stages.auth = 'run';
-      if (e.config && e.config.applications.length) {
-        stages.config = e.config.applications.some((a) => statusLabel('EntitlementStatus', a.params.EntitlementStatus ?? 1)[1] === 'err') ? 'fail' : 'ok';
+      if (e.st === 511 && stages.auth === 'ok') stages.auth = 'run';
+      if (e.ca) {
+        stages.config = e.ee ? 'fail' : 'ok';
         if (stages.auth !== 'fail') stages.auth = 'ok';
       }
-      if (/CheckEligibility/i.test(e.operation || '') || e.config && e.config.applications.some((a) => a.params.CompanionAppEligibility !== undefined || a.params.PrimaryAppEligibility !== undefined)) {
-        stages.eligibility = e.findings.some((x) => /Eligibility-(INCOMPATIBLE|DISABLED)|OP-ERROR/.test(x.code)) || !e.ok ? 'fail' : 'ok';
+      if (/CheckEligibility/i.test(e.op || '') || e.el) {
+        stages.eligibility = hasF(e, F, /Eligibility-(INCOMPATIBLE|DISABLED)|OP-ERROR/) || !e.ok ? 'fail' : 'ok';
       }
-      if (/ManageSubscription|manageSubscription|transferPlan/i.test(e.operation || '')) {
-        stages.subscription = !e.ok || e.findings.some((x) => /OP-ERROR|SUB-NO-DOWNLOADINFO/.test(x.code)) ? 'fail' : 'ok';
-        if (e.findings.some((x) => x.code === 'SUB-DELAYED_DOWNLOAD' || x.code === 'SUB-CONTINUE_TO_WEBSITE')) stages.subscription = 'run';
+      if (/ManageSubscription|transferPlan/i.test(e.op || '')) {
+        stages.subscription = !e.ok || hasF(e, F, /OP-ERROR|SUB-NO-DOWNLOADINFO/) ? 'fail' : 'ok';
+        if (hasF(e, F, /^SUB-(DELAYED_DOWNLOAD|CONTINUE_TO_WEBSITE)$/)) stages.subscription = 'run';
       }
-      if (e.findings.some((x) => x.code === 'SUB-DOWNLOAD_PROFILE' || x.code === 'SUB-DONE')) stages.download = 'ok';
+      if (hasF(e, F, /^SUB-(DOWNLOAD_PROFILE|DONE)$/)) stages.download = 'ok';
+      if (!pendingWhy) for (const i of e.f) if (/CONTINUE_TO_WEBSITE|DELAYED|NOT_AVAILABLE|PROVISIONING/.test(F[i].code)) { pendingWhy = F[i].title; break; }
     }
-    f.stages = stages;
+    f.stages = internKey(stageKeys, Object.values(stages).join(','), () => stages);
+    f.pendingWhy = pendingWhy;
 
-    // Flow-level rules
+    // Flow-level rules (eventIdx = position inside the flow)
     const seen = new Map();
-    for (const e of evs) {
-      const k = `${e.apps.join(',')}|${e.operation || ''}|${e.method}`;
-      if (!seen.has(k)) seen.set(k, []);
-      seen.get(k).push(e);
+    for (let i = 0; i < evs.length; i++) {
+      const e = evs[i];
+      const k = `${e.apps.join(',')}|${e.op || ''}|${e.m}`;
+      let l = seen.get(k);
+      if (!l) seen.set(k, (l = []));
+      l.push(i);
     }
     for (const [k, list] of seen) {
-      const ts = list.map((e) => e.ts).filter(Boolean);
-      for (let i = 0; i + 4 < ts.length; i++) {
-        if (ts[i + 4] - ts[i] < 120000) {
-          f.findings.push({ sev: 'warn', code: 'FLOW-RETRY-STORM', title: `Tormenta de reintentos (${list.length}× ${k.split('|')[1] || k.split('|')[0]})`, detail: '≥5 peticiones idénticas en menos de 2 minutos.', fix: 'Verifica back-off exponencial del cliente y que el ES devuelva Retry-After en 429/503.', spec: 'TS.43 §2.7', eventId: list[i].id });
+      const idx = list.filter((i) => evs[i].ts);
+      for (let j = 0; j + 4 < idx.length; j++) {
+        if (evs[idx[j + 4]].ts - evs[idx[j]].ts < 120000) {
+          findings.push({ sev: 'warn', code: 'FLOW-RETRY-STORM', title: `Tormenta de reintentos (${list.length}× ${k.split('|')[1] || k.split('|')[0]})`, detail: '≥5 peticiones idénticas en menos de 2 minutos.', fix: 'Verifica back-off exponencial del cliente y que el ES devuelva Retry-After en 429/503.', spec: 'TS.43 §2.7', idx: idx[j] });
           break;
         }
       }
     }
-    const lastChallenge = [...evs].reverse().find((e) => e.eapResp && e.eapResp.subtype === 1);
-    if (lastChallenge && !evs.some((e) => e.id > lastChallenge.id && e.eapReq))
-      f.findings.push({ sev: 'warn', code: 'FLOW-EAP-ABANDONED', title: 'Challenge EAP-AKA sin respuesta del dispositivo', detail: 'El dispositivo no devolvió AT_RES tras el Challenge.', fix: 'Posible fallo de acceso a la USIM (permisos de carrier privileges / ARA-M) o timeout del cliente.', spec: 'TS.43 §2.8.1', eventId: lastChallenge.id });
-    const syncFail = evs.find((e) => e.findings.some((x) => x.code === 'EAP-SYNC-FAIL'));
-    if (syncFail) {
-      const recovered = evs.some((e) => e.id > syncFail.id && (e.config && e.config.token || (e.eapResp && e.eapResp.code === 3)));
-      f.findings.push({ sev: recovered ? 'info' : 'err', code: recovered ? 'FLOW-RESYNC-OK' : 'FLOW-RESYNC-FAIL', title: recovered ? 'Resincronización SQN completada' : 'Resincronización SQN no completada', detail: '', fix: recovered ? '' : 'El ES no emitió un nuevo Challenge válido tras AUTS: revisar interfaz SWx/N13 con HSS/UDM.', spec: 'TS 33.102 §6.3.5', eventId: syncFail.id });
+    let lastChallenge = -1;
+    for (let i = evs.length - 1; i >= 0; i--) if (evs[i].er === 1) { lastChallenge = i; break; }
+    if (lastChallenge >= 0 && !evs.some((e, i) => i > lastChallenge && e.eqc !== -1))
+      findings.push({ sev: 'warn', code: 'FLOW-EAP-ABANDONED', title: 'Challenge EAP-AKA sin respuesta del dispositivo', detail: 'El dispositivo no devolvió AT_RES tras el Challenge.', fix: 'Posible fallo de acceso a la USIM (permisos de carrier privileges / ARA-M) o timeout del cliente.', spec: 'TS.43 §2.8.1', idx: lastChallenge });
+    const syncFail = evs.findIndex((e) => hasF(e, F, /^EAP-SYNC-FAIL$/));
+    if (syncFail >= 0) {
+      const recovered = evs.some((e, i) => i > syncFail && (e.tok || e.erc === 3));
+      findings.push({ sev: recovered ? 'info' : 'err', code: recovered ? 'FLOW-RESYNC-OK' : 'FLOW-RESYNC-FAIL', title: recovered ? 'Resincronización SQN completada' : 'Resincronización SQN no completada', detail: '', fix: recovered ? '' : 'El ES no emitió un nuevo Challenge válido tras AUTS: revisar interfaz SWx/N13 con HSS/UDM.', spec: 'TS 33.102 §6.3.5', idx: syncFail });
     }
-    const e511 = evs.find((e) => e.status === 511);
-    if (e511 && evs.some((e) => e.id > e511.id && e.config && e.config.token))
-      f.findings.push({ sev: 'info', code: 'FLOW-511-RECOVERED', title: 'Token caducado y re-autenticación correcta', detail: '', fix: '', spec: 'TS.43 §2.8.2', eventId: e511.id });
+    const e511 = evs.findIndex((e) => e.st === 511);
+    if (e511 >= 0 && evs.some((e, i) => i > e511 && e.tok))
+      findings.push({ sev: 'info', code: 'FLOW-511-RECOVERED', title: 'Token caducado y re-autenticación correcta', detail: '', fix: '', spec: 'TS.43 §2.8.2', idx: e511 });
+    for (const x of findings) x.eventId = evs[x.idx].id;
+    f.findings = findings.length ? findings : EMPTY_LIST;
 
-    const all = evs.flatMap((e) => e.findings.map((x) => Object.assign({ eventId: e.id }, x))).concat(f.findings);
-    const lastEv = evs[evs.length - 1];
-    const specific = (x) => (/^(HTTP-|LAT-)/.test(x.code) ? 0 : 1);
-    const worst = all.filter((x) => SEV_RANK[x.sev] >= 3).sort((a, b) => SEV_RANK[b.sev] - SEV_RANK[a.sev] || specific(b) - specific(a) || b.eventId - a.eventId)[0];
-    const lastOk = lastEv.ok && !Object.values(stages).includes('fail');
-    if (stages.download === 'ok' || (lastOk && (stages.config === 'ok' || (lastEv.apple && lastEv.apple.status === 6000) || stages.subscription === 'ok'))) f.outcome = 'success';
+    // Root cause: most severe, then most specific, then latest
+    const specific = (code) => (/^(HTTP-|LAT-)/.test(code) ? 0 : 1);
+    let worst = null;
+    const consider = (def, idx) => {
+      const r = SEV_RANK[def.sev];
+      if (r < 3) return;
+      if (!worst || r > worst.r || (r === worst.r && (specific(def.code) > worst.s || (specific(def.code) === worst.s && idx > worst.idx))))
+        worst = { r, s: specific(def.code), idx, def };
+    };
+    let sev = 0;
+    for (let i = 0; i < evs.length; i++) {
+      if (evs[i].sev > sev) sev = evs[i].sev;
+      for (const fid of evs[i].f) consider(F[fid], i);
+    }
+    for (const x of findings) { consider(x, x.idx); if (SEV_RANK[x.sev] > sev) sev = SEV_RANK[x.sev]; }
+
+    const last = evs.length - 1, lastEv = evs[last];
+    const anyFail = Object.values(stages).includes('fail');
+    const lastOk = lastEv.ok && !anyFail;
+    if (stages.download === 'ok' || (lastOk && (stages.config === 'ok' || lastEv.as === 6000 || stages.subscription === 'ok'))) f.outcome = 'success';
     else if (Object.values(stages).includes('run') && lastOk) f.outcome = 'pending';
     else if (worst || !lastEv.ok) f.outcome = 'failed';
     else f.outcome = 'success';
-    if (f.outcome === 'success' && worst && worst.eventId === lastEv.id) f.outcome = 'failed';
-    f.rootCause = f.outcome === 'failed' ? (worst || { title: 'Último paso con error', sev: 'err' }) : null;
-    f.sev = all.reduce((m, x) => (SEV_RANK[x.sev] > SEV_RANK[m] ? x.sev : m), 'ok');
+    if (f.outcome === 'success' && worst && worst.idx === last) f.outcome = 'failed';
+    f.rootCause = f.outcome === 'failed'
+      ? (worst ? Object.assign({}, worst.def, { eventId: evs[worst.idx].id }) : { title: 'Último paso con error', sev: 'err', code: 'LAST-STEP' })
+      : null;
+    f.sev = SEVS[sev];
     f.durationMs = f.start && f.end ? f.end - f.start : null;
   }
 
   // ---------- stats ----------
-  function pct(arr, p) {
-    if (!arr.length) return null;
-    const s = [...arr].sort((a, b) => a - b);
-    return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))];
+  function pct(sorted, n, p) {
+    return n ? sorted[Math.min(n - 1, Math.floor((p / 100) * n))] : null;
   }
 
-  function stats(events, flows) {
+  function stats(events, flows, devices, F) {
     const byApp = {}, byStatus = {}, byFamily = {}, byOp = {}, byVendor = {}, findings = {};
-    const lat = [];
-    let ok = 0;
+    const lat = new Float64Array(events.length);
+    let nl = 0, ok = 0, t0 = null, t1 = null;
+    const eap = { challenges: 0, syncFail: 0, reject: 0, success: 0 };
+    const addFinding = (def, evId) => {
+      let g = findings[def.code];
+      if (!g) g = findings[def.code] = { code: def.code, title: def.title.replace(/\(\d+s\)|\d+ ms|\(\d+×.*\)/g, '…'), sev: def.sev, count: 0, events: [], ex: def };
+      g.count++;
+      if (g.events.length < 300) g.events.push(evId);
+    };
     for (const e of events) {
-      (e.apps.length ? e.apps : ['—']).forEach((a) => { byApp[a] = (byApp[a] || 0) + 1; });
-      const fam = e.apps.length ? S.app(e.apps[0]).family : 'other';
-      byFamily[fam] = byFamily[fam] || { total: 0, ok: 0 };
-      byFamily[fam].total++; if (e.ok) byFamily[fam].ok++;
-      const st = e.status != null ? String(e.status) : '—';
+      if (e.apps.length) for (const a of e.apps) byApp[a] = (byApp[a] || 0) + 1; else byApp['—'] = (byApp['—'] || 0) + 1;
+      const fam = familyOf(e.apps);
+      const bf = byFamily[fam] || (byFamily[fam] = { total: 0, ok: 0 });
+      bf.total++; if (e.ok) bf.ok++;
+      const st = e.st != null ? String(e.st) : '—';
       byStatus[st] = (byStatus[st] || 0) + 1;
-      if (e.operation) byOp[e.operation] = byOp[e.operation] || { total: 0, ok: 0 }, byOp[e.operation].total++, e.ok && byOp[e.operation].ok++;
-      if (e.vendor) byVendor[e.vendor] = (byVendor[e.vendor] || 0) + 1;
-      if (e.latencyMs != null) lat.push(e.latencyMs);
+      if (e.op) { const o = byOp[e.op] || (byOp[e.op] = { total: 0, ok: 0 }); o.total++; if (e.ok) o.ok++; }
+      if (e.ven) byVendor[e.ven] = (byVendor[e.ven] || 0) + 1;
+      if (e.lat != null) lat[nl++] = e.lat;
       if (e.ok) ok++;
-      for (const f of e.findings) if (SEV_RANK[f.sev] >= 2) (findings[f.code] = findings[f.code] || { code: f.code, title: f.title.replace(/\(\d+s\)|\d+ ms/g, '…'), sev: f.sev, count: 0, events: [] }).count++, findings[f.code].events.push(e.id);
+      if (e.ts) { if (t0 === null || e.ts < t0) t0 = e.ts; if (t1 === null || e.ts > t1) t1 = e.ts; }
+      for (const i of e.f) if (SEV_RANK[F[i].sev] >= 2) addFinding(F[i], e.id);
+      if (e.er === 1) eap.challenges++;
+      if (e.eq === 4) eap.syncFail++;
+      if (e.eq === 2) eap.reject++;
+      if (e.erc === 3 || (e.eqc !== -1 && e.tok)) eap.success++;
     }
-    for (const fl of flows) for (const f of fl.findings) if (SEV_RANK[f.sev] >= 2) (findings[f.code] = findings[f.code] || { code: f.code, title: f.title.replace(/\(\d+×.*\)/, ''), sev: f.sev, count: 0, events: [] }).count++, findings[f.code].events.push(f.eventId);
+    for (const fl of flows) for (const x of fl.findings) if (SEV_RANK[x.sev] >= 2) addFinding(x, x.eventId);
 
-    const tss = events.map((e) => e.ts).filter(Boolean);
-    let t0 = null, t1 = null;
-    for (const t of tss) { if (t0 === null || t < t0) t0 = t; if (t1 === null || t > t1) t1 = t; }
     const buckets = [];
     if (t0 != null) {
       const span = Math.max(t1 - t0, 60000);
       const nb = 60, size = Math.ceil(span / nb);
       for (let i = 0; i < nb; i++) buckets.push({ t: t0 + i * size, ok: 0, err: 0 });
-      for (const e of events) if (e.ts) { const b = buckets[Math.min(nb - 1, Math.floor((e.ts - t0) / size))]; e.ok ? b.ok++ : b.err++; }
+      for (const e of events) if (e.ts) { const b = buckets[Math.min(nb - 1, Math.floor((e.ts - t0) / size))]; if (e.ok) b.ok++; else b.err++; }
     }
-    const histo = [0, 100, 250, 500, 1000, 2000, 5000, 10000, Infinity].map((lim, i, a) => ({ lim, label: i === 0 ? '' : (a[i - 1] >= 1000 ? a[i - 1] / 1000 + 's' : a[i - 1] + 'ms'), n: 0 })).slice(1);
-    for (const l of lat) { const h = histo.find((x) => l < x.lim); h.n++; }
+    const limits = [100, 250, 500, 1000, 2000, 5000, 10000, Infinity];
+    const histo = limits.map((lim) => ({ lim, n: 0 }));
+    const sorted = lat.subarray(0, nl).sort();
+    for (let i = 0; i < nl; i++) { const v = sorted[i]; histo[limits.findIndex((l) => v < l)].n++; }
     const outcomes = { success: 0, failed: 0, pending: 0 };
+    const esim = flows.filter((f) => f.family === 'esim');
     for (const f of flows) outcomes[f.outcome]++;
     return {
       total: events.length, ok, successRate: events.length ? ok / events.length : 0,
-      devices: new Set(events.map((e) => e.device)).size, flows: flows.length, outcomes,
-      p50: pct(lat, 50), p95: pct(lat, 95), p99: pct(lat, 99),
-      byApp, byStatus, byFamily, byOp, byVendor, buckets, histo, t0, t1,
-      topFindings: Object.values(findings).sort((a, b) => SEV_RANK[b.sev] - SEV_RANK[a.sev] || b.count - a.count),
-      eap: {
-        challenges: events.filter((e) => e.eapResp && e.eapResp.subtype === 1).length,
-        syncFail: events.filter((e) => e.eapReq && e.eapReq.subtype === 4).length,
-        reject: events.filter((e) => e.eapReq && e.eapReq.subtype === 2).length,
-        success: events.filter((e) => (e.eapResp && e.eapResp.code === 3) || (e.eapReq && e.config && e.config.token)).length
-      }
+      devices, flows: flows.length, outcomes,
+      p50: pct(sorted, nl, 50), p95: pct(sorted, nl, 95), p99: pct(sorted, nl, 99),
+      byApp, byStatus, byFamily, byOp, byVendor, buckets, histo, t0, t1, eap,
+      funnel: {
+        total: esim.length,
+        steps: [['Autenticación', 'auth'], ['Elegibilidad', 'eligibility'], ['Suscripción', 'subscription'], ['Descarga perfil', 'download']]
+          .map(([label, k]) => [label, esim.filter((f) => f.stages[k] === 'ok').length])
+      },
+      topFindings: Object.values(findings).sort((a, b) => SEV_RANK[b.sev] - SEV_RANK[a.sev] || b.count - a.count)
     };
   }
 
-  function analyze(events) {
-    events.sort((a, b) => (a.ts || 0) - (b.ts || 0) || a.id - b.id);
-    events.forEach(analyzeEvent);
+  /** Device assignment, flows and statistics over compact events already sorted by time. */
+  function analyzeCompact(events, F) {
     assignDevices(events);
-    const flows = buildFlows(events);
-    return { events, flows, stats: stats(events, flows) };
+    const { flows, devices, order } = buildFlows(events, F);
+    return { flows, order, stats: stats(events, flows, devices, F) };
   }
 
-  root.ESAnalyzer = { analyze, analyzeEvent, SEV_RANK };
+  root.ESAnalyzer = {
+    analyzeEvent, analyzeCompact, compact, flowEvents, reqLabel, reqSub, respLabel, mask, familyOf, SEV_RANK, SEVS
+  };
 })(typeof self !== 'undefined' ? self : this);

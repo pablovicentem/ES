@@ -410,31 +410,9 @@
     return ev;
   }
 
-  function splitRecords(text) {
-    const lines = text.split(/\r?\n/);
-    const recs = [];
-    let cur = null;
-    const anyStart = lines.some((l) => RE_REC_START.test(l));
-    if (!anyStart) {
-      return text.split(/\n\s*\n/).map((b, i) => ({ text: b.trim(), line: i + 1 })).filter((r) => r.text);
-    }
-    lines.forEach((l, i) => {
-      if (RE_REC_START.test(l) && !(cur && cur.openBraces > 0)) {
-        if (cur) recs.push(cur);
-        cur = { text: l, line: i + 1, openBraces: braceDelta(l) };
-      } else if (cur) {
-        cur.text += '\n' + l;
-        cur.openBraces += braceDelta(l);
-      } else if (l.trim()) {
-        cur = { text: l, line: i + 1, openBraces: braceDelta(l) };
-      }
-    });
-    if (cur) recs.push(cur);
-    return recs;
-  }
   function braceDelta(l) {
     let d = 0;
-    for (const c of l) { if (c === '{') d++; else if (c === '}') d--; }
+    for (let i = 0; i < l.length; i++) { const c = l.charCodeAt(i); if (c === 123) d++; else if (c === 125) d--; }
     return Math.max(d, -1000);
   }
 
@@ -450,42 +428,48 @@
     if (resp.ts && req.ts && req.latencyMs == null && resp.ts >= req.ts) req.latencyMs = resp.ts - req.ts;
     for (const [k, v] of Object.entries(resp.query)) if (!(k in req.query)) req.query[k] = v;
     req.raw = req.raw + '\n' + resp.raw;
+    if (req.ranges && resp.ranges) for (const r of resp.ranges) req.ranges.push(r);
     req.merged = true;
   }
 
-  function correlate(events) {
-    const out = [];
+  // Streaming request/response correlation. Complete events are emitted immediately;
+  // requests wait (bounded) for their response.
+  function createCorrelator(emit) {
     const pendingById = new Map();
     const pending = [];
-    for (const ev of events) {
-      const isReqOnly = ev.method && !hasResponse(ev);
-      const isRespOnly = !ev.method && hasResponse(ev);
-      if (isRespOnly) {
-        let target = ev.requestId && pendingById.get(ev.requestId);
-        if (!target && !ev.requestId) {
-          for (let i = pending.length - 1; i >= 0; i--) {
-            const p = pending[i];
-            if (p.requestId) continue;
-            if (ev.clientIp && p.clientIp && ev.clientIp !== p.clientIp) continue;
-            if (ev.ts && p.ts && ev.ts - p.ts > 120000) break;
-            target = p; break;
+    const release = (ev) => { if (ev.requestId && pendingById.get(ev.requestId) === ev) pendingById.delete(ev.requestId); emit(ev); };
+    return {
+      push(ev) {
+        const isReqOnly = ev.method && !hasResponse(ev);
+        const isRespOnly = !ev.method && hasResponse(ev);
+        if (isRespOnly) {
+          let target = ev.requestId && pendingById.get(ev.requestId);
+          if (!target && !ev.requestId) {
+            for (let i = pending.length - 1; i >= 0; i--) {
+              const p = pending[i];
+              if (p.requestId) continue;
+              if (ev.clientIp && p.clientIp && ev.clientIp !== p.clientIp) continue;
+              if (ev.ts && p.ts && ev.ts - p.ts > 120000) break;
+              target = p; break;
+            }
+          }
+          if (target) {
+            mergeInto(target, ev);
+            pending.splice(pending.indexOf(target), 1);
+            release(target);
+            return;
           }
         }
-        if (target) {
-          mergeInto(target, ev);
-          pending.splice(pending.indexOf(target), 1);
-          if (target.requestId) pendingById.delete(target.requestId);
-          continue;
+        if (isReqOnly) {
+          pending.push(ev);
+          if (ev.requestId) pendingById.set(ev.requestId, ev);
+          if (pending.length > 500) release(pending.shift());
+          return;
         }
-      }
-      if (isReqOnly) {
-        pending.push(ev);
-        if (ev.requestId) pendingById.set(ev.requestId, ev);
-        if (pending.length > 500) pending.shift();
-      }
-      out.push(ev);
-    }
-    return out;
+        emit(ev);
+      },
+      end() { while (pending.length) release(pending.shift()); }
+    };
   }
 
   function finalize(ev) {
@@ -516,29 +500,105 @@
     return ev;
   }
 
-  function parse(text, fileName) {
-    const t0 = Date.now();
-    const year = new Date().getUTCFullYear();
-    const lines = text.split(/\r?\n/).filter((l) => l.trim());
-    const jsonLines = lines.filter((l) => l.trim().startsWith('{')).length;
-    const isJsonl = lines.length && jsonLines / lines.length > 0.6;
-    let raw = [];
-    if (isJsonl) {
-      let n = 0;
-      for (const l of text.split(/\r?\n/)) {
-        n++;
-        const s = l.trim();
-        if (!s.startsWith('{')) continue;
-        try { raw.push(parseJsonRecord(JSON.parse(s), s, `${fileName}:${n}`)); }
-        catch { raw.push(parseTextRecord(s, `${fileName}:${n}`, year)); }
-      }
-    } else {
-      for (const r of splitRecords(text)) raw.push(parseTextRecord(r.text, `${fileName}:${r.line}`, year));
+  const MAX_RECORD_CHARS = 1 << 20;
+  const SNIFF_LINES = 400;
+
+  /** Parse one record of a file whose mode ('jsonl' | 'text' | 'blocks') is already known. */
+  function parseRecord(text, mode, src, year) {
+    if (mode === 'jsonl') {
+      const s = text.trim();
+      try { return parseJsonRecord(JSON.parse(s), s, src); } catch { return parseTextRecord(s, src, year); }
     }
-    const interesting = raw.filter(isInteresting);
-    const events = correlate(interesting).map(finalize);
-    return { events, format: isJsonl ? 'JSON Lines' : 'Texto / HTTP', lines: lines.length, records: raw.length, ms: Date.now() - t0 };
+    return parseTextRecord(mode === 'blocks' ? text.trim() : text, src, year);
   }
 
-  root.ESParser = { parse, decodeEap, parseCharacteristicXml, configFromTree, configFromJson, parseQuery, parseTs, extractJsonObjects, parseTextRecord, finalize };
+  /**
+   * Incremental parser: feed lines with their [start, end) offsets; emits finalized events carrying
+   * `ranges` (offsets of the records that compose them) and `line`.
+   */
+  function createStream(fileName, emit) {
+    const year = new Date().getUTCFullYear();
+    const st = { mode: null, lines: 0, records: 0 };
+    const sniff = [];
+    let n = 0, cur = null;
+    const corr = createCorrelator((ev) => emit(finalize(ev)));
+
+    function record(text, s, e, num) {
+      st.records++;
+      const ev = parseRecord(text, st.mode, `${fileName}:${num}`, year);
+      ev.ranges = [[s, e]];
+      ev.line = num;
+      if (isInteresting(ev)) corr.push(ev);
+    }
+    function flush() {
+      if (!cur) return;
+      record(cur.parts.join('\n'), cur.s, cur.e, cur.n);
+      cur = null;
+    }
+    function open(l, s, e, num) { cur = { parts: [l], len: l.length, s, e, n: num, braces: braceDelta(l) }; }
+    function append(l, e) {
+      if (cur.len < MAX_RECORD_CHARS) { cur.parts.push(l); cur.len += l.length + 1; }
+      cur.e = e;
+      cur.braces += braceDelta(l);
+    }
+    function feed(l, s, e, num) {
+      const blank = !l.trim();
+      if (!blank) st.lines++;
+      if (st.mode === 'jsonl') { if (!blank) record(l, s, e, num); return; }
+      if (st.mode === 'blocks') {
+        if (blank) flush(); else if (cur) append(l, e); else open(l, s, e, num);
+        return;
+      }
+      if (RE_REC_START.test(l) && !(cur && cur.braces > 0)) { flush(); open(l, s, e, num); }
+      else if (cur) append(l, e);
+      else if (!blank) open(l, s, e, num);
+    }
+    function decide() {
+      const ne = sniff.filter((x) => x[0].trim());
+      const json = ne.filter((x) => x[0].trim().startsWith('{')).length;
+      st.mode = ne.length && json / ne.length > 0.6 ? 'jsonl' : (ne.some((x) => RE_REC_START.test(x[0])) ? 'text' : 'blocks');
+      for (const x of sniff) feed(x[0], x[1], x[2], x[3]);
+      sniff.length = 0;
+    }
+    return {
+      push(line, s, e) {
+        n++;
+        if (st.mode === null) {
+          sniff.push([line, s, e, n]);
+          if (sniff.length >= SNIFF_LINES) decide();
+          return;
+        }
+        feed(line, s, e, n);
+      },
+      end() {
+        if (st.mode === null) decide();
+        flush();
+        corr.end();
+        return { mode: st.mode, format: st.mode === 'jsonl' ? 'JSON Lines' : 'Texto / HTTP', lines: st.lines, records: st.records };
+      }
+    };
+  }
+
+  /** Whole-text convenience wrapper (decoder, small inputs). Offsets are character positions. */
+  function parse(text, fileName) {
+    const t0 = Date.now();
+    const events = [];
+    const stream = createStream(fileName, (ev) => events.push(ev));
+    let pos = 0;
+    while (pos <= text.length) {
+      let nl = text.indexOf('\n', pos);
+      if (nl < 0) nl = text.length;
+      let line = text.slice(pos, nl);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (nl < text.length || line) stream.push(line, pos, nl);
+      pos = nl + 1;
+    }
+    const info = stream.end();
+    return Object.assign({ events, ms: Date.now() - t0 }, info);
+  }
+
+  root.ESParser = {
+    parse, createStream, parseRecord, mergeInto, decodeEap, parseCharacteristicXml, configFromTree, configFromJson,
+    parseQuery, parseTs, extractJsonObjects, parseTextRecord, finalize
+  };
 })(typeof self !== 'undefined' ? self : this);

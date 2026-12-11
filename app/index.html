@@ -32,10 +32,10 @@
       <h1 id="title">Dashboard</h1>
       <div class="search"><input id="q" placeholder="Buscar IMEI, IMSI, EID, rid, AppID, operación…  ( / )" autocomplete="off"></div>
       <div class="actions">
-        <span class="chip" id="dataset" hidden></span>
+        <button class="chip chip-btn" id="files-chip" hidden title="Ver y gestionar ficheros cargados"></button>
         <button class="btn ghost" id="btn-demo">✦ Demo</button>
         <button class="btn ghost" id="btn-export" disabled>⇩ Exportar</button>
-        <label class="btn primary">⇪ Cargar logs<input type="file" id="file" multiple hidden></label>
+        <label class="btn primary">⇪ Añadir logs<input type="file" id="file" multiple hidden></label>
       </div>
     </header>
 
@@ -43,7 +43,7 @@
       <div class="drop" id="drop">
         <div class="orb"></div>
         <h2>Arrastra aquí tus logs del Entitlement Server</h2>
-        <p>Texto plano, access logs nginx/Apache, JSON Lines, volcados HTTP… con cuerpos XML/JSON TS.43, paquetes <code>eap-relay-packet</code> y mensajes Apple ES.</p>
+        <p>Texto plano, access logs nginx/Apache, JSON Lines, volcados HTTP… (también <code>.gz</code>) con cuerpos XML/JSON TS.43, paquetes <code>eap-relay-packet</code> y mensajes Apple ES. Puedes añadir muchos ficheros: se acumulan y se procesan en paralelo, en streaming.</p>
         <div class="drop-actions">
           <label class="btn primary big">Seleccionar ficheros<input type="file" id="file2" multiple hidden></label>
           <button class="btn ghost big" id="btn-demo2">✦ Probar con datos demo</button>
@@ -66,7 +66,12 @@
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
   <div class="scrim" id="scrim"></div>
-  <div class="loader" id="loader" hidden><div class="ring"></div><p id="loader-msg">Analizando…</p></div>
+  <div class="progress card" id="progress" hidden>
+    <div class="row"><div class="ring sm"></div><b id="pg-title">Procesando…</b><button class="btn sm ghost" id="pg-cancel" style="margin-left:auto">Cancelar</button></div>
+    <div class="pg-track"><div class="pg-bar" id="pg-bar"></div></div>
+    <div class="mono dim" id="pg-detail" style="font-size:12px"></div>
+    <div class="dim trunc" id="pg-current" style="font-size:11.5px;max-width:100%"></div>
+  </div>
   <div class="tooltip" id="tip" hidden></div>
   <div class="toast" id="toast" hidden></div>
 

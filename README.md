@@ -4,8 +4,21 @@ Analizador web de logs de **Entitlement Server** para eSIM y servicios de operad
 **GSMA TS.43** (ODSA, VoLTE/VoWiFi/SMSoIP), **RCS** (GSMA RCC.14 / RCC.07) y el **Apple Entitlement Server**.
 Acceso protegido por usuario y contraseña.
 
-> 🔒 Los logs se procesan **íntegramente en el navegador** (Web Worker). El servidor sólo sirve
+> 🔒 Los logs se procesan **íntegramente en el navegador** (Web Workers). El servidor sólo sirve
 > la aplicación y gestiona la autenticación: ningún log se sube ni se almacena.
+
+## Volumen: muchos ficheros, GB de logs
+
+- Los ficheros se **acumulan**: añade más en cualquier momento (botón, arrastrar o 🗂 *Ficheros
+  cargados*, donde también puedes quitarlos o vaciar todo). Se ignoran duplicados (mismo nombre y tamaño).
+- Lectura en **streaming** desde disco (nunca se carga el fichero entero en memoria), en **paralelo**
+  (un worker por núcleo) y con soporte de **`.gz`**.
+- Cada evento se guarda en forma **compacta**: sólo los campos de análisis y la posición del
+  registro en el fichero. El log original se **relee del disco** al abrir un evento.
+- Referencia medida (Chromium, 8 núcleos): **1,5 GB / 3,3 M eventos en ~37 s**, ~1,4 GB de RAM;
+  búsquedas, filtros y vistas en 1–2 s. La RAM estimada se muestra en 🗂 y se avisa al superar ~2,5 GB
+  (el límite práctico de un worker del navegador ronda los 4 GB).
+- Los ficheros no persisten al recargar la página: hay que volver a añadirlos.
 
 ## Puesta en marcha
 
@@ -96,7 +109,9 @@ app/                SPA protegida
   js/spec.js        Base de conocimiento TS.43 / RCS / EAP / Apple
   js/parser.js      Parser multi-formato + decodificador EAP
   js/analyzer.js    Motor de diagnóstico, flujos y estadísticas
-  js/worker.js      Análisis en segundo plano (Web Worker)
+  js/ingest.js      Lectura en streaming (texto/.gz) con offsets de byte
+  js/parse-worker.js Worker de parseo (pool, uno por núcleo)
+  js/worker.js      "Base de datos" en memoria: eventos compactos, flujos y consultas paginadas
   js/ui.js          Interfaz
 tests/              Tests del servidor: python3 -m unittest discover -s tests -t .
 ```
