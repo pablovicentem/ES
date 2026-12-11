@@ -84,10 +84,79 @@
 
   function spark(values, { w = 120, h = 30, color = '#7c5cff' } = {}) {
     if (values.length < 2) return '';
-    const max = Math.max(1, ...values);
+    let max = 1;
+    for (const v of values) if (v > max) max = v;
     const pts = values.map((v, i) => `${(i / (values.length - 1)) * w},${h - (v / max) * (h - 2) - 1}`).join(' ');
     return `<svg width="${w}" height="${h}"><polyline points="${pts}" fill="none" stroke="${esc(color)}" stroke-width="1.6"/></svg>`;
   }
 
-  root.ESCharts = { donut, gauge, timeline, vbars, hbars, spark, esc, fmt };
+  const tlabel = (t, span) => {
+    const d = new Date(t);
+    return span > 2 * 86400000 ? d.toLocaleDateString([], { day: '2-digit', month: '2-digit' }) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  };
+
+  /** Stacked bars. buckets: [{ t, size, values: [] }], series: [{ label, color }]. Bars carry data-zoom="from,to". */
+  function stacked(buckets, series, { h = 240 } = {}) {
+    if (!buckets.length) return '<div class="empty-mini">Sin incidencias en el periodo</div>';
+    const W = 1000, pad = { l: 40, r: 8, t: 10, b: 24 };
+    let max = 1;
+    for (const b of buckets) { const s = b.values.reduce((a, v) => a + v, 0); if (s > max) max = s; }
+    const bw = (W - pad.l - pad.r) / buckets.length;
+    const y = (v) => pad.t + (h - pad.t - pad.b) * (1 - v / max);
+    const span = buckets[buckets.length - 1].t - buckets[0].t;
+    let s = '';
+    for (let i = 0; i <= 4; i++) {
+      const v = Math.round((max * i) / 4), yy = y(v);
+      s += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${yy}" y2="${yy}" stroke="#1a1f45"/><text x="${pad.l - 6}" y="${yy + 4}" text-anchor="end">${fmt(v)}</text>`;
+    }
+    buckets.forEach((b, i) => {
+      const x = pad.l + i * bw + 1.5, w = Math.max(bw - 3, 1);
+      let acc = 0, rects = '';
+      const tipRows = [];
+      b.values.forEach((v, k) => {
+        if (!v) return;
+        const y1 = y(acc + v), y0 = y(acc);
+        rects += `<rect x="${x}" y="${y1}" width="${w}" height="${Math.max(y0 - y1, 0.5)}" fill="${esc(series[k].color)}"/>`;
+        tipRows.push(`<i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${esc(series[k].color)}"></i> ${esc(series[k].label)}: <b>${v}</b>`);
+        acc += v;
+      });
+      const tip = `${esc(new Date(b.t).toLocaleString())} → ${esc(new Date(b.t + b.size).toLocaleTimeString())}<br>${tipRows.join('<br>') || 'Sin incidencias'}${acc ? '<br><span style="opacity:.7">clic para ampliar</span>' : ''}`;
+      s += `<g class="bar-anim zoomable" style="animation-delay:${i * 8}ms" data-tip="${esc(tip)}" data-html="1" data-zoom="${b.t},${b.t + b.size}">
+        <rect x="${x}" y="${pad.t}" width="${w}" height="${h - pad.t - pad.b}" fill="transparent"/>${rects}</g>`;
+      if (i % 10 === 0) s += `<text x="${x}" y="${h - 6}">${esc(tlabel(b.t, span))}</text>`;
+    });
+    return `<svg viewBox="0 0 ${W} ${h}" width="100%" height="${h}" preserveAspectRatio="none">${s}</svg>`;
+  }
+
+  /** Multi-line time series. times: [t], series: [{ label, color, values }]. */
+  function lines(times, series, { h = 240 } = {}) {
+    if (!times.length || !series.length) return '<div class="empty-mini">Sin datos en el periodo</div>';
+    const W = 1000, pad = { l: 40, r: 8, t: 10, b: 24 };
+    let max = 1;
+    for (const sr of series) for (const v of sr.values) if (v > max) max = v;
+    const n = times.length;
+    const x = (i) => pad.l + (n === 1 ? 0 : (i / (n - 1)) * (W - pad.l - pad.r));
+    const y = (v) => pad.t + (h - pad.t - pad.b) * (1 - v / max);
+    const span = times[n - 1] - times[0];
+    let s = '';
+    for (let i = 0; i <= 4; i++) {
+      const v = Math.round((max * i) / 4), yy = y(v);
+      s += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${yy}" y2="${yy}" stroke="#1a1f45"/><text x="${pad.l - 6}" y="${yy + 4}" text-anchor="end">${fmt(v)}</text>`;
+    }
+    for (let i = 0; i < n; i += Math.max(1, Math.round(n / 8))) s += `<text x="${x(i)}" y="${h - 6}" text-anchor="middle">${esc(tlabel(times[i], span))}</text>`;
+    for (const sr of series) {
+      const pts = sr.values.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+      s += `<polyline points="${x(0)},${y(0)} ${pts} ${x(n - 1)},${y(0)}" fill="${esc(sr.color)}" opacity=".08"/>`;
+      s += `<polyline class="line-anim" points="${pts}" fill="none" stroke="${esc(sr.color)}" stroke-width="2" stroke-linejoin="round"/>`;
+    }
+    const step = (W - pad.l - pad.r) / Math.max(1, n - 1);
+    for (let i = 0; i < n; i++) {
+      const tip = `${esc(new Date(times[i]).toLocaleString())}<br>` + series.map((sr) => `<i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${esc(sr.color)}"></i> ${esc(sr.label)}: <b>${sr.values[i]}</b>`).join('<br>');
+      s += `<rect x="${x(i) - step / 2}" y="${pad.t}" width="${step}" height="${h - pad.t - pad.b}" fill="transparent" data-tip="${esc(tip)}" data-html="1"/>`;
+    }
+    return `<svg viewBox="0 0 ${W} ${h}" width="100%" height="${h}" preserveAspectRatio="none">${s}</svg>`;
+  }
+
+  root.ESCharts = { donut, gauge, timeline, vbars, hbars, spark, stacked, lines, esc, fmt };
 })(this);

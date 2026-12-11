@@ -5,6 +5,8 @@ Sólo sirve ficheros estáticos; el análisis de logs se hace íntegramente en e
 """
 import argparse
 import json
+import re
+import subprocess
 import mimetypes
 import secrets
 import ssl
@@ -15,9 +17,10 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from auth_store import UserStore
+from ssh_sources import SourceError, SourceManager
 
 ROOT = Path(__file__).parent.resolve()
 PUBLIC_DIR = ROOT / "public"
@@ -28,6 +31,7 @@ SESSION_IDLE_TTL = 60 * 60
 MAX_FAILS = 5
 FAIL_WINDOW = 15 * 60
 MAX_BODY = 4096
+MAX_API_BODY = 64 * 1024
 
 CSP = (
     "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -96,6 +100,7 @@ class Handler(BaseHTTPRequestHandler):
     users: UserStore = None
     sessions: SessionStore = None
     limiter: RateLimiter = None
+    sources: SourceManager = None
     secure_cookies = False
 
     # ---------- helpers ----------
@@ -197,6 +202,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect("/login")
         if path == "/":
             return self._redirect("/app/")
+        if path.startswith("/api/"):
+            return self._api_get(path)
         if path.startswith("/app/"):
             return self._serve_file(APP_DIR, path[len("/app/"):])
         return self._send(HTTPStatus.NOT_FOUND, b"Not found")
@@ -210,7 +217,118 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logout":
             self.sessions.delete(self._token())
             return self._json(200, {"ok": True}, {"Set-Cookie": self._cookie("", 0)})
+        if not self._current_user():
+            return self._json(401, {"error": "unauthorized"})
+        return self._api_post(path)
+
+    # ---------- SSH sources API (authenticated) ----------
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_API_BODY:
+            raise SourceError("Petición inválida")
+        try:
+            data = json.loads(self.rfile.read(length))
+        except ValueError:
+            raise SourceError("JSON inválido")
+        if not isinstance(data, dict):
+            raise SourceError("JSON inválido")
+        return data
+
+    def _api_get(self, path):
+        q = parse_qs(urlsplit(self.path).query)
+        arg = lambda k: (q.get(k) or [""])[0]
+        try:
+            if path == "/api/sources":
+                return self._json(200, {"sources": self.sources.list()})
+            if path == "/api/sources/files":
+                return self._json(200, self.sources.status(arg("id")))
+            if path == "/api/jobs":
+                return self._json(200, self.sources.job(arg("id")))
+            if path.startswith("/api/cache/"):
+                parts = path.split("/")
+                if len(parts) != 5:
+                    return self._send(HTTPStatus.NOT_FOUND, b"Not found")
+                return self._serve_range(self.sources.cache_path(parts[3], parts[4]))
+        except SourceError as exc:
+            return self._json(400, {"error": str(exc)})
+        except subprocess.TimeoutExpired:
+            return self._json(504, {"error": "El servidor remoto no responde"})
         return self._json(404, {"error": "not found"})
+
+    def _api_post(self, path):
+        try:
+            data = self._read_json()
+            if path == "/api/sources/save":
+                return self._json(200, {"source": self.sources.save(data)})
+            src = self.sources.get(str(data.get("id", "")))
+            if path == "/api/sources/delete":
+                self.sources.delete(src["id"])
+                return self._json(200, {"ok": True})
+            if path == "/api/sources/connect":
+                self.sources.connect(src, str(data.get("password") or "") or None)
+                self.log_message("ssh connect source=%s host=%s", src["id"], src["host"])
+                return self._json(200, {"ok": True})
+            if path == "/api/sources/disconnect":
+                self.sources.disconnect(src)
+                return self._json(200, {"ok": True})
+            if path == "/api/sources/sync":
+                paths = data.get("paths")
+                if not isinstance(paths, list) or not paths:
+                    raise SourceError("Indica los ficheros a sincronizar")
+                return self._json(200, {"job": self.sources.start_sync(src["id"], paths)})
+            if path == "/api/sources/clear-cache":
+                self.sources.clear_cache(src["id"])
+                return self._json(200, {"ok": True})
+        except SourceError as exc:
+            return self._json(400, {"error": str(exc)})
+        except subprocess.TimeoutExpired:
+            return self._json(504, {"error": "El servidor remoto no responde"})
+        return self._json(404, {"error": "not found"})
+
+    def _serve_range(self, target: Path):
+        size = target.stat().st_size
+        start, end = 0, size - 1
+        rng = self.headers.get("Range")
+        status = HTTPStatus.OK
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+            if not m or (not m.group(1) and not m.group(2)):
+                return self._send(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, headers={"Content-Range": f"bytes */{size}"})
+            if m.group(1):
+                start = int(m.group(1))
+                end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            if start >= size and size > 0 or start > end + 1:
+                return self._send(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, headers={"Content-Range": f"bytes */{size}"})
+            status = HTTPStatus.PARTIAL_CONTENT
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self._security_headers()
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if self.command == "HEAD" or not length:
+            return
+        with target.open("rb") as fh:
+            fh.seek(start)
+            left = length
+            while left:
+                chunk = fh.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                left -= len(chunk)
 
     def _login(self):
         try:
@@ -246,6 +364,7 @@ def build_server(host, port, users=None, secure_cookies=False):
     Handler.users = users or UserStore()
     Handler.sessions = SessionStore()
     Handler.limiter = RateLimiter()
+    Handler.sources = SourceManager()
     Handler.secure_cookies = secure_cookies
     return ThreadingHTTPServer((host, port), Handler)
 

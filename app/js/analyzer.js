@@ -212,7 +212,7 @@
       ts: ev.ts, st: ev.status, lat: ev.latencyMs, sev: SEV_RANK[ev.sev], ok: !!ev.ok,
       apps: ev.apps.length ? ev.apps : NOAPPS, inh: false, op: ev.operation, m: ev.method, path: ev.path,
       ip: ev.clientIp, rid: ev.requestId != null ? String(ev.requestId) : null,
-      imei: ev.imei, imsi: ev.imsi, plmn: ev.plmn, ven: ev.vendor, mdl: ev.model,
+      imei: ev.imei, imsi: ev.imsi, tel: phoneOf(ev), plmn: ev.plmn, ven: ev.vendor, mdl: ev.model,
       adev: (ev.apple && ev.apple.deviceId) || null,
       xid: [q.terminal_eid, q.companion_terminal_id, q.companion_terminal_eid].filter(Boolean).join(' ') || null,
       eqc: ev.eapReq ? (ev.eapReq.code || 0) : -1, eq: ev.eapReq ? (ev.eapReq.subtype || 0) : -1,
@@ -228,6 +228,11 @@
     };
   }
 
+  function phoneOf(ev) {
+    let t = ev.query.MSISDN || (ev.apple && (ev.apple['phone-number'] || ev.apple.msisdn)) || null;
+    if (!t && ev.config) for (const a of ev.config.applications) if (a.params.MSISDN) { t = a.params.MSISDN; break; }
+    return t ? String([].concat(t)[0]) : null;
+  }
   const isEap = (e) => e.eqc !== -1 || e.erc !== -1;
   const hasF = (e, F, re) => { for (const i of e.f) if (re.test(F[i].code)) return true; return false; };
   const famCache = new Map();
@@ -239,7 +244,7 @@
 
   // ---------- device keys & flows (compact events, sorted by time) ----------
   function assignDevices(events) {
-    const byIp = new Map(), byImsi = new Map(), lastApps = new Map(), keys = new Map();
+    const byIp = new Map(), byImsi = new Map(), byTel = new Map(), lastApps = new Map(), keys = new Map();
     const K = (p, v) => { const k = p + v; let c = keys.get(k); if (c === undefined) { keys.set(k, k); c = k; } return c; };
     let lastKey = null, lastTs = null, lastEap = false;
     for (const ev of events) {
@@ -249,6 +254,8 @@
       if (!key && ev.adev) key = K('apple:', ev.adev);
       if (!key && ev.imsi && byImsi.has(ev.imsi)) key = byImsi.get(ev.imsi);
       if (!key && ev.imsi) key = K('imsi:', ev.imsi);
+      if (!key && ev.tel && byTel.has(ev.tel)) key = byTel.get(ev.tel);
+      if (!key && ev.tel) key = K('tel:', ev.tel);
       if (!key && ev.ip && byIp.has(ev.ip)) {
         const p = byIp.get(ev.ip);
         if (!ev.ts || !p.ts || ev.ts - p.ts < 120000) key = p.key;
@@ -260,6 +267,7 @@
       if (!ev.apps.length && eap && lastApps.has(key)) { ev.apps = lastApps.get(key); ev.inh = true; }
       if (ev.apps.length) lastApps.set(key, ev.apps);
       if (ev.imsi) byImsi.set(ev.imsi, key);
+      if (ev.tel) byTel.set(ev.tel, key);
       if (ev.ip) { const o = byIp.get(ev.ip); if (o) { o.key = key; o.ts = ev.ts; } else byIp.set(ev.ip, { key, ts: ev.ts }); }
       lastKey = key; lastTs = ev.ts; lastEap = eap;
     }
@@ -312,7 +320,7 @@
 
   function analyzeFlow(f, evs, F) {
     const first = (k) => { for (const e of evs) if (e[k]) return e[k]; return null; };
-    f.imei = first('imei'); f.imsi = first('imsi'); f.vendor = first('ven'); f.model = first('mdl'); f.plmn = first('plmn');
+    f.imei = first('imei'); f.imsi = first('imsi'); f.tel = first('tel'); f.vendor = first('ven'); f.model = first('mdl'); f.plmn = first('plmn');
     const appSet = new Set();
     for (const e of evs) for (const a of e.apps) appSet.add(a);
     const appList = [...appSet];

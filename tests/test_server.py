@@ -1,11 +1,16 @@
 import http.client
 import json
+import os
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
-import server
+_DATA = tempfile.TemporaryDirectory()
+os.environ["ESLENS_DATA_DIR"] = _DATA.name
+
+import server  # noqa: E402  (data dir must be set before import)
+import ssh_sources  # noqa: E402
 from auth_store import UserStore, hash_password, verify_password
 
 PASSWORD = "Sup3rSecretPass!"
@@ -102,6 +107,42 @@ class ServerTest(unittest.TestCase):
         for p in ("/app/../server.py", "/app/%2e%2e/server.py", "/public/../data/users.json", "/app/../auth_store.py"):
             resp, _ = self.req("GET", p, headers={"Cookie": cookie})
             self.assertEqual(resp.status, 404, p)
+
+    def test_sources_api_requires_login(self):
+        resp, _ = self.req("GET", "/api/sources")
+        self.assertEqual(resp.status, 401)
+        resp, _ = self.req("POST", "/api/sources/save", {"host": "h", "user": "u", "paths": ["/var/log/es.log"]})
+        self.assertEqual(resp.status, 401)
+
+    def test_source_validation_rejects_shell_injection(self):
+        cookie = self.login()[1].split(";")[0]
+        for bad in ["/var/log/$(id).log", "/var/log/a;rm -rf ~", "relative/es.log", "/var/log/`id`"]:
+            resp, body = self.req("POST", "/api/sources/save", {"host": "es1", "user": "u", "paths": [bad]}, {"Cookie": cookie})
+            self.assertEqual(resp.status, 400, bad)
+        resp, body = self.req("POST", "/api/sources/save", {"host": "-oProxyCommand=x", "user": "u", "paths": ["/var/log/es.log"]}, {"Cookie": cookie})
+        self.assertEqual(resp.status, 400)
+        resp, body = self.req("POST", "/api/sources/save", {"name": "ES", "host": "es1.local", "user": "ops", "paths": ["/var/log/es/es.log*"]}, {"Cookie": cookie})
+        self.assertEqual(resp.status, 200)
+        sid = json.loads(body)["source"]["id"]
+        resp, body = self.req("POST", "/api/sources/sync", {"id": sid, "paths": ["/etc/passwd"]}, {"Cookie": cookie})
+        self.assertEqual(resp.status, 400)
+
+    def test_cache_served_with_ranges_only_for_indexed_files(self):
+        cookie = self.login()[1].split(";")[0]
+        sid = "a1b2c3d4e5f6"
+        d = Path(ssh_sources.CACHE_DIR) / sid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "es.log__1").write_bytes(b"0123456789")
+        (d / "index.json").write_text(json.dumps({"es.log__1": {"rpath": "/x/es.log", "inode": "1", "size": 10}}))
+        resp, body = self.req("GET", f"/api/cache/{sid}/es.log__1", headers={"Cookie": cookie, "Range": "bytes=3-6"})
+        self.assertEqual((resp.status, body), (206, b"3456"))
+        self.assertEqual(resp.getheader("Content-Range"), "bytes 3-6/10")
+        resp, body = self.req("GET", f"/api/cache/{sid}/es.log__1", headers={"Cookie": cookie, "Range": "bytes=8-"})
+        self.assertEqual(body, b"89")
+        resp, _ = self.req("GET", f"/api/cache/{sid}/index.json", headers={"Cookie": cookie})
+        self.assertEqual(resp.status, 400)
+        resp, _ = self.req("GET", f"/api/cache/{sid}/es.log__1")
+        self.assertEqual(resp.status, 401)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,41 @@ Acceso protegido por usuario y contraseña.
 > 🔒 Los logs se procesan **íntegramente en el navegador** (Web Workers). El servidor sólo sirve
 > la aplicación y gestiona la autenticación: ningún log se sube ni se almacena.
 
+## Servidores SSH y tiempo real (como MobaXterm, pero con gráficas)
+
+En **⌁ Servidores SSH** das de alta cada servidor del Entitlement Server: host, puerto, usuario,
+jump host opcional y rutas de logs con comodines (`/var/log/es/es.log*`).
+
+- **Autenticación**: tus claves / agente SSH / `~/.ssh/config`, o **contraseña**. La contraseña se usa
+  una sola vez para abrir una conexión SSH persistente (OpenSSH ControlMaster, 8 h) y **nunca se guarda**.
+- **⇆ Comparar con el servidor**: lista los ficheros remotos y te dice si tu copia está *Al día*,
+  *Hay datos nuevos (+X MB)*, es *Nuevo* o *Nuevo (rotación)*.
+- **⇩ Descargar y analizar**: sólo se transfieren los **bytes nuevos** (`tail -c +offset`, comprimido
+  por SSH) a una caché local (`data/cache/`) y el navegador analiza **sólo lo añadido**, sin perder
+  peticiones que aún esperan su respuesta ni duplicar eventos.
+- **⟳ Actualizar** (barra superior) o **actualización automática** cada 15 s / 30 s / 1 min / 5 min:
+  gráficas, incidencias y contadores casi en tiempo real.
+- **Rotación de logs**: un fichero renombrado por logrotate conserva su caché (se identifica por
+  inode), el nuevo `es.log` se añade solo y el rotado se cierra. Los `.gz` rotados no se añaden
+  automáticamente (suelen ser copias de lo que ya tienes).
+
+Requisitos: cliente OpenSSH en la máquina donde corre `server.py` (macOS/Linux; en Windows usar WSL).
+Las rutas remotas se validan y se citan para evitar inyección de comandos; sólo se pueden leer
+ficheros que coincidan con las rutas configuradas.
+
+## Incidencias, contadores y búsqueda por teléfono
+
+- **⚠ Incidencias**: gráfico apilado de todas las incidencias por tipo en el tiempo. Clic en una barra
+  para ampliar ese periodo (y *Reducir zoom*), clic en un tipo para filtrar. La tabla muestra hora,
+  **teléfono**, dispositivo, servicio, incidencia y **en qué punto falló** (Autenticación,
+  Elegibilidad, Suscripción, Configuración…), con acceso directo al flujo completo.
+- **∑ Contadores (grep)**: tus `grep` habituales como reglas con expresión regular, opcionalmente
+  *agrupadas por* un grupo de captura (p.ej. `app=(ap\d{4})`). Cada regla tiene su serie temporal,
+  totales y desglose; se recalculan al añadirlas y se actualizan en vivo. Exportables a CSV.
+- **Búsqueda por teléfono (MSISDN)** en la barra de búsqueda, en cualquier formato
+  (`+34 600 11 22 33`, `0034600112233`, `600112233`): muestra todos los flujos de ese dispositivo,
+  el paso donde falló y la causa raíz.
+
 ## Volumen: muchos ficheros, GB de logs
 
 - Los ficheros se **acumulan**: añade más en cualquier momento (botón, arrastrar o 🗂 *Ficheros
@@ -102,6 +137,7 @@ La especificación de Apple se distribuye a operadores bajo NDA. ES Lens reconoc
 
 ```
 server.py           Servidor HTTP(S) con sesiones, CSP y rate-limit (stdlib)
+ssh_sources.py      Servidores SSH: conexión, listado, sincronización incremental y caché
 auth_store.py       Almacén de usuarios PBKDF2
 manage_users.py     CLI de gestión de usuarios
 public/             Pantalla de login (única parte accesible sin sesión)

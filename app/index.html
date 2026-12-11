@@ -17,7 +17,10 @@
       <a data-view="dashboard" class="active"><i>◈</i>Dashboard</a>
       <a data-view="flows"><i>⇄</i>Flujos <em id="nb-flows"></em></a>
       <a data-view="events"><i>≣</i>Eventos <em id="nb-events"></em></a>
+      <a data-view="incidents"><i>⚠</i>Incidencias</a>
       <a data-view="diagnostics"><i>⚑</i>Diagnóstico <em id="nb-diag" class="hot"></em></a>
+      <a data-view="counters"><i>∑</i>Contadores <em id="nb-rules"></em></a>
+      <a data-view="sources"><i>⌁</i>Servidores SSH <em id="nb-live" class="live-dot"></em></a>
       <a data-view="decoder"><i>⌬</i>Decodificador</a>
       <a data-view="reference"><i>§</i>Referencia</a>
     </nav>
@@ -30,7 +33,15 @@
   <main class="main">
     <header class="top">
       <h1 id="title">Dashboard</h1>
-      <div class="search"><input id="q" placeholder="Buscar IMEI, IMSI, EID, rid, AppID, operación…  ( / )" autocomplete="off"></div>
+      <div class="search"><input id="q" placeholder="Buscar teléfono, IMEI, IMSI, EID, rid, AppID, error…  ( / )" autocomplete="off"></div>
+      <div class="live" id="live" hidden>
+        <span class="pulse"></span><span id="live-txt">En vivo</span>
+        <select id="live-auto" title="Actualización automática">
+          <option value="0">Manual</option><option value="15000">cada 15 s</option><option value="30000">cada 30 s</option>
+          <option value="60000">cada 1 min</option><option value="300000">cada 5 min</option>
+        </select>
+        <button class="btn sm" id="live-refresh" title="Traer lo nuevo de los servidores">⟳ Actualizar</button>
+      </div>
       <div class="actions">
         <button class="chip chip-btn" id="files-chip" hidden title="Ver y gestionar ficheros cargados"></button>
         <button class="btn ghost" id="btn-demo">✦ Demo</button>

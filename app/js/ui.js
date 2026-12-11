@@ -8,13 +8,19 @@
   const SEV_COLOR = { crit: 'var(--crit)', err: 'var(--err)', warn: 'var(--warn)', info: 'var(--info)', ok: 'var(--ok)' };
   const SEV_NAME = { crit: 'Crítico', err: 'Error', warn: 'Aviso', info: 'Info', ok: 'OK' };
   const OUTCOME = { success: ['Completado', 'ok'], failed: ['Fallido', 'err'], pending: ['Pendiente', 'warn'] };
-  const TITLES = { dashboard: 'Dashboard', flows: 'Flujos por dispositivo', events: 'Explorador de eventos', diagnostics: 'Diagnóstico', decoder: 'Decodificador', reference: 'Referencia TS.43 · RCS · Apple' };
+  const TITLES = { dashboard: 'Dashboard', flows: 'Flujos por dispositivo', events: 'Explorador de eventos', incidents: 'Incidencias', diagnostics: 'Diagnóstico', counters: 'Contadores (grep)', sources: 'Servidores SSH', decoder: 'Decodificador', reference: 'Referencia TS.43 · RCS · Apple' };
+  const NO_DATA_VIEWS = ['decoder', 'reference', 'sources', 'counters'];
+  const PALETTE = ['#ff5d7a', '#ffc35c', '#7c5cff', '#00d4ff', '#36e2b4', '#ff9f43', '#b18cff', '#5ca8ff', '#8b93b8'];
   const PAGE = 300;
 
   const st = {
     summary: null, view: 'dashboard', q: '', mask: localStorage.getItem('eslens.mask') !== '0',
     selFlow: null, evLimit: PAGE, busy: false, gen: 0,
-    fEv: { fam: 'all', res: 'all', sev: 'all' }, fFlow: { out: 'all', fam: 'all' }, refQ: '', decoderText: ''
+    fEv: { fam: 'all', res: 'all', sev: 'all' }, fFlow: { out: 'all', fam: 'all' }, refQ: '', decoderText: '',
+    inc: { from: null, to: null, minSev: 3, code: null, stack: [] },
+    rules: JSON.parse(localStorage.getItem('eslens.rules') || 'null') || [],
+    selSource: null, srcStatus: {}, autoMs: +(localStorage.getItem('eslens.autoMs') || 0), autoNew: localStorage.getItem('eslens.autoNew') !== '0',
+    lastRefresh: null, refreshing: false, editRule: null
   };
   const hasData = () => !!(st.summary && st.summary.events);
   // Measured ~420 B per compact event and ~120 B per flow in the db worker (Chromium).
@@ -114,21 +120,22 @@
     const pctDone = d.bytesTotal ? Math.min(100, (d.bytesDone / d.bytesTotal) * 100) : 0;
     const speed = d.ms ? d.bytesDone / (d.ms / 1000) : 0;
     const eta = speed ? (d.bytesTotal - d.bytesDone) / speed : 0;
-    $('#pg-title').textContent = `Procesando ${d.filesDone}/${d.filesTotal} fichero(s) · ${pctDone.toFixed(0)}%`;
+    $('#pg-title').textContent = `${d.label || 'Procesando'} ${d.filesDone}/${d.filesTotal} fichero(s) · ${pctDone.toFixed(0)}%`;
     $('#pg-bar').classList.remove('indet');
     $('#pg-bar').style.width = pctDone + '%';
-    $('#pg-detail').textContent = `${bytes(d.bytesDone)} / ${bytes(d.bytesTotal)} · ${speed ? bytes(speed) + '/s' : '…'} · ${fmt(d.events)} eventos${eta > 2 ? ` · ~${dur(Math.round(eta * 1000))} restantes` : ''}`;
+    $('#pg-detail').textContent = `${bytes(d.bytesDone)} / ${bytes(d.bytesTotal)} · ${speed ? bytes(speed) + '/s' : '…'}${d.events ? ` · ${fmt(d.events)} eventos` : ''}${eta > 2 ? ` · ~${dur(Math.round(eta * 1000))} restantes` : ''}`;
     $('#pg-current').textContent = d.current && d.current.length ? d.current.join(', ') : '';
-    $('#pg-cancel').hidden = false;
+    $('#pg-cancel').hidden = !!d.noCancel;
   }
 
-  function setSummary(s) {
+  function setSummary(s, soft) {
     st.summary = s;
-    st.evLimit = PAGE;
-    st.selFlow = null;
-    closeDrawer();
-    if (!hasData() && ['dashboard', 'flows', 'events', 'diagnostics'].includes(st.view)) st.view = 'dashboard';
-    if (hasData() && ['decoder', 'reference'].includes(st.view)) st.view = 'dashboard';
+    if (!soft) {
+      st.evLimit = PAGE;
+      st.selFlow = null;
+      closeDrawer();
+      if (hasData() && ['decoder', 'reference'].includes(st.view)) st.view = 'dashboard';
+    }
     updateChrome();
     render();
   }
@@ -140,10 +147,25 @@
     chip.hidden = !files.length;
     chip.textContent = `🗂 ${files.length} fichero(s) · ${bytes(files.reduce((n, f) => n + f.size, 0))}`;
     $('#btn-export').disabled = !hasData() || st.busy;
+    $('#btn-demo').hidden = hasData();
     $('#nb-flows').textContent = hasData() ? fmt(s.flows) : '';
     $('#nb-events').textContent = hasData() ? fmt(s.events) : '';
     const nErr = hasData() ? s.stats.topFindings.filter((f) => A.SEV_RANK[f.sev] >= 3).length : 0;
     $('#nb-diag').textContent = nErr || '';
+    $('#nb-rules').textContent = st.rules.length || '';
+    const live = files.filter((f) => f.remote && f.status === 'ready');
+    $('#nb-live').textContent = live.length ? '●' : '';
+    $('#live').hidden = !live.length;
+    updateLiveText();
+  }
+  function updateLiveText() {
+    const el = $('#live');
+    if (el.hidden) return;
+    const ago = st.lastRefresh ? Math.round((Date.now() - st.lastRefresh) / 1000) : null;
+    $('#live-txt').textContent = st.refreshing ? 'Actualizando…'
+      : ago == null ? 'En vivo' : `hace ${ago < 60 ? ago + ' s' : Math.round(ago / 60) + ' min'}`;
+    el.classList.toggle('off', !st.autoMs);
+    el.classList.toggle('stale', !!st.autoMs && ago != null && ago * 1000 > st.autoMs * 3);
   }
 
   // ---------- views ----------
@@ -157,10 +179,10 @@
     $('#title').textContent = TITLES[st.view];
     $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === st.view));
     const v = $('#view');
-    if (!hasData() && !['decoder', 'reference'].includes(st.view)) { $('#empty').hidden = false; v.hidden = true; return; }
+    if (!hasData() && !NO_DATA_VIEWS.includes(st.view)) { $('#empty').hidden = false; v.hidden = true; return; }
     $('#empty').hidden = true; v.hidden = false;
     v.style.animation = 'none'; void v.offsetWidth; v.style.animation = '';
-    const fn = { dashboard: renderDashboard, flows: renderFlows, events: renderEvents, diagnostics: renderDiagnostics, decoder: renderDecoder, reference: renderReference }[st.view];
+    const fn = { dashboard: renderDashboard, flows: renderFlows, events: renderEvents, incidents: renderIncidents, diagnostics: renderDiagnostics, counters: renderCounters, sources: renderSources, decoder: renderDecoder, reference: renderReference }[st.view];
     Promise.resolve(fn(v, gen)).catch((err) => { if (gen === st.gen) toast('Error: ' + err.message, true); console.error(err); });
   }
   const stale = (gen) => gen !== st.gen;
@@ -240,7 +262,7 @@
     const [lbl, cls] = OUTCOME[f.outcome];
     return `<div class="fcard ${f.id === st.selFlow ? 'sel' : ''}" data-flow="${f.id}" style="--c:${SEV_COLOR[cls]}">
       <div class="h"><b>${esc(f.model || f.vendor || 'Dispositivo')}</b><span class="b ${cls}" style="margin-left:auto">${lbl}</span></div>
-      <div class="mono dim" style="font-size:11.5px">${esc(dev(f.device))} · ${fmt(f.n)} ev · ${dur(f.durationMs)} · ${esc(time(f.start))}</div>
+      <div class="mono dim" style="font-size:11.5px">${f.tel ? `📞 ${esc(mask(f.tel))} · ` : ''}${esc(dev(f.device))} · ${fmt(f.n)} ev · ${dur(f.durationMs)} · ${esc(time(f.start))}</div>
       <div class="apps">${f.apps.map(appChip).join('')}</div>
       ${f.why ? `<div class="why">⚠ ${esc(f.why)}</div>` : ''}</div>`;
   }
@@ -259,11 +281,11 @@
       : [['auth', 'Autenticación'], ['config', 'Configuración']];
     const icon = { ok: '✓', fail: '✕', run: '…', idle: '·' };
     const rc = f.rootCause;
-    const ids = [['IMEI', f.imei], ['IMSI', f.imsi], ['PLMN', f.plmn], ['Fabricante', f.vendor], ['Modelo', f.model], ['Inicio', time(f.start, true)], ['Duración', dur(f.durationMs)]].filter((x) => x[1]);
+    const ids = [['Teléfono', f.tel], ['IMEI', f.imei], ['IMSI', f.imsi], ['PLMN', f.plmn], ['Fabricante', f.vendor], ['Modelo', f.model], ['Inicio', time(f.start, true)], ['Duración', dur(f.durationMs)]].filter((x) => x[1]);
     $('#flow-detail').innerHTML = `
       <div class="row" style="flex-wrap:wrap"><h2 style="margin:0;font-size:18px">${esc(f.model || f.vendor || 'Dispositivo')}</h2><span class="b ${cls}">${lbl}</span>${f.apps.map(appChip).join(' ')}
         <button class="btn sm ghost" style="margin-left:auto" data-filter-dev="${esc(f.device)}">Ver eventos</button></div>
-      <div class="ids">${ids.map(([k, x]) => `<div><small>${k}</small><span class="mono">${esc(['IMEI', 'IMSI'].includes(k) ? mask(x) : x)}</span></div>`).join('')}</div>
+      <div class="ids">${ids.map(([k, x]) => `<div><small>${k}</small><span class="mono">${esc(['IMEI', 'IMSI', 'Teléfono'].includes(k) ? mask(x) : x)}</span></div>`).join('')}</div>
       <div class="section-t">Progreso del flujo</div>
       <div class="stepper">${steps.map(([k, l], i) => `${i ? `<div class="step-line ${f.stages[steps[i - 1][0]] === 'ok' ? 'ok' : ''}"></div>` : ''}<div class="step ${f.stages[k]}"><div class="c">${icon[f.stages[k]]}</div>${l}</div>`).join('')}</div>
       ${f.outcome === 'failed' && rc ? `<div class="rootcause"><h4 class="err">Causa raíz: ${esc(rc.title)}</h4><div class="mut">${esc(maskText(rc.detail || ''))}</div>${rc.fix ? `<div class="fix">${esc(maskText(rc.fix))}</div>` : ''}${rc.spec ? `<div class="dim mono" style="margin-top:6px;font-size:11px">${esc(rc.spec)}</div>` : ''}</div>`
@@ -322,7 +344,7 @@
   }
   function evRow(e) {
     return `<tr data-ev="${e.id}"><td><span class="dot ${e.sev}"></span></td><td class="mono dim">${esc(time(e.ts))}</td>
-      <td class="mono trunc" style="max-width:190px">${esc(dev(e.dev))}</td><td>${e.apps.slice(0, 3).map(appChip).join(' ')}</td>
+      <td class="mono trunc" style="max-width:190px">${esc(dev(e.dev))}${e.tel ? `<div class="dim" style="font-size:11px">📞 ${esc(mask(e.tel))}</div>` : ''}</td><td>${e.apps.slice(0, 3).map(appChip).join(' ')}</td>
       <td class="trunc" style="max-width:240px">${esc(e.rl)}</td><td>${httpBadge(e.st)}</td>
       <td class="mono ${e.lat > 3000 ? 'warn' : 'dim'}">${e.lat != null ? e.lat + ' ms' : '—'}</td>
       <td class="trunc ${e.top ? e.top.sev : ''}">${e.top ? esc(e.top.title) : '<span class="dim">—</span>'}</td></tr>`;
@@ -477,6 +499,278 @@
     openDrawer();
   }
 
+  // ----- server API (SSH sources) -----
+  async function api(path, body) {
+    const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' } : { credentials: 'same-origin' });
+    if (r.status === 401) { location.href = '/login'; throw new Error('Sesión caducada'); }
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  }
+  const STATE = {
+    synced: ['Al día', 'ok'], behind: ['Hay datos nuevos', 'warn'], new: ['Nuevo', 'info'], rotated: ['Nuevo (rotación)', 'info'], changed: ['Cambiado', 'warn']
+  };
+  const loadedKey = (sid, cache) => `${sid}|${cache}`;
+  const loadedRemote = () => new Map((st.summary ? st.summary.files : []).filter((f) => f.remote && f.status === 'ready').map((f) => [f.key, f]));
+
+  // ----- sources view -----
+  async function renderSources(v, gen) {
+    loading(v);
+    const { sources } = await api('/api/sources');
+    if (stale(gen)) return;
+    if (!sources.some((x) => x.id === st.selSource)) st.selSource = sources[0] ? sources[0].id : null;
+    const sel = sources.find((x) => x.id === st.selSource);
+    const live = loadedRemote();
+    v.innerHTML = `
+      <div class="src-grid">
+        <div>
+          <button class="btn primary" data-src-act="new" style="width:100%;margin-bottom:12px">＋ Nuevo servidor</button>
+          ${sources.map((x) => `<div class="scard ${x.id === st.selSource ? 'sel' : ''}" data-src-sel="${x.id}">
+            <div class="row"><span class="dot ${x.connected ? 'ok' : ''}" style="${x.connected ? '' : 'background:var(--dim)'}"></span><b>${esc(x.name)}</b>
+              <span class="b n" style="margin-left:auto">${x.auth === 'password' ? '🔑 contraseña' : '🗝 clave'}</span></div>
+            <div class="mono dim" style="font-size:12px;margin-top:4px">${esc(x.user)}@${esc(x.host)}:${x.port}${x.jump ? ` · vía ${esc(x.jump)}` : ''}</div>
+            <div class="paths">${x.paths.map(esc).join('<br>')}</div>
+            <div class="dim" style="font-size:11.5px;margin-top:6px">${[...live.values()].filter((f) => f.sid === x.id).length} fichero(s) en análisis</div>
+          </div>`).join('') || `<div class="card"><div class="empty-mini">Añade el servidor donde están los logs del Entitlement Server.<br><br>Usa tus claves SSH / <code>~/.ssh/config</code> o una contraseña (no se guarda).</div></div>`}
+        </div>
+        <div class="card" id="src-panel">${sel ? sourcePanel(sel, live) : '<div class="empty-mini">Selecciona o crea un servidor</div>'}</div>
+      </div>`;
+    if (sel && sel.connected && !st.srcStatus[sel.id]) loadStatus(sel.id).catch((err) => toast(err.message, true));
+  }
+
+  function sourcePanel(x, live) {
+    const status = st.srcStatus[x.id];
+    const head = `<div class="row" style="flex-wrap:wrap">
+        <h2 style="margin:0;font-size:18px">${esc(x.name)}</h2>
+        <span class="b ${x.connected ? 'ok' : 'n'}">${x.connected ? 'Conectado' : 'Desconectado'}</span>
+        <span style="margin-left:auto"></span>
+        ${x.connected ? `<button class="btn sm" data-src-act="status" data-id="${x.id}">⇆ Comparar con el servidor</button>
+          <button class="btn sm ghost" data-src-act="disconnect" data-id="${x.id}">Desconectar</button>`
+        : `<button class="btn sm primary" data-src-act="connect" data-id="${x.id}">Conectar</button>`}
+        <button class="btn sm ghost" data-src-act="edit" data-id="${x.id}">Editar</button>
+        <button class="btn sm ghost" data-src-act="delete" data-id="${x.id}">🗑</button></div>`;
+    if (!x.connected) return head + `<div class="empty-mini">Conecta para ver los logs disponibles en el servidor.</div>`;
+    if (!status) return head + '<div class="empty-mini"><div class="ring sm"></div>Listando ficheros remotos…</div>';
+    const rows = status.files.map((f) => {
+      const [lbl, cls] = STATE[f.state] || [f.state, 'n'];
+      const inA = live.get(loadedKey(x.id, f.cache));
+      const preselect = f.state !== 'synced' && !f.gz && (inA || f === status.files.find((y) => !y.gz));
+      return `<tr><td><input type="checkbox" class="src-pick" value="${esc(f.path)}" ${preselect ? 'checked' : ''}></td>
+        <td class="mono" title="${esc(f.path)}">${esc(f.path.split('/').pop())}${f.renamedFrom ? `<div class="dim" style="font-size:11px">antes ${esc(f.renamedFrom.split('/').pop())}</div>` : ''}</td>
+        <td>${bytes(f.size)}</td><td class="dim">${esc(time(f.mtime * 1000))}</td>
+        <td><span class="b ${cls}">${lbl}</span>${f.pending && f.state === 'behind' ? ` <span class="dim">+${bytes(f.pending)}</span>` : ''}</td>
+        <td>${inA ? `<span class="ok">✓ ${fmt(inA.events)} ev</span>` : '<span class="dim">—</span>'}${f.gz ? ' <span class="b n">gz</span>' : ''}</td></tr>`;
+    }).join('');
+    return head + `
+      <div class="row mt" style="flex-wrap:wrap"><span class="dim">Comprobado ${esc(time(status.checkedAt * 1000))}</span>
+        <span style="margin-left:auto"></span>
+        <button class="btn sm ghost" data-src-act="pick-active">Seleccionar activos</button>
+        <button class="btn sm ghost" data-src-act="pick-all">Todos</button>
+        <button class="btn sm primary" data-src-act="sync" data-id="${x.id}">⇩ Descargar y analizar seleccionados</button></div>
+      <div class="tbl-wrap mt" style="max-height:none"><table><thead><tr><th></th><th>Fichero</th><th>Tamaño</th><th>Modificado</th><th>Estado</th><th>En análisis</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" class="empty-mini">Ningún fichero coincide con las rutas</td></tr>'}</tbody></table></div>
+      <p class="hint mt">Solo se transfieren los bytes nuevos (comprimidos por SSH) y se analizan de forma incremental. Un fichero renombrado por logrotate conserva su caché.
+        Los <code>.gz</code> rotados suelen ser copias de lo que ya tienes: añádelos solo si necesitas histórico.</p>
+      <div class="row mt"><label class="switch"><input type="checkbox" id="auto-new" ${st.autoNew ? 'checked' : ''}><span></span>Al actualizar, añadir automáticamente ficheros nuevos (rotación)</label>
+        <button class="btn sm ghost" data-src-act="clear-cache" data-id="${x.id}" style="margin-left:auto">Vaciar caché local</button></div>`;
+  }
+
+  async function loadStatus(sid) {
+    st.srcStatus[sid] = await api(`/api/sources/files?id=${encodeURIComponent(sid)}`);
+    if (st.view === 'sources') render();
+    return st.srcStatus[sid];
+  }
+
+  function sourceForm(x) {
+    x = x || { port: 22, auth: 'key', paths: [] };
+    $('#drawer-title').innerHTML = `<b>${x.id ? 'Editar servidor' : 'Nuevo servidor'}</b><div class="dim" style="font-size:12px;margin-top:4px">Igual que tu sesión de MobaXterm: host, usuario y rutas de los logs.</div>`;
+    $('#drawer-tabs').hidden = true;
+    $('#drawer-body').innerHTML = `<form class="form" id="src-form" autocomplete="off">
+      <input type="hidden" name="id" value="${esc(x.id || '')}">
+      <label>Nombre<input name="name" value="${esc(x.name || '')}" placeholder="ES producción nodo 1"></label>
+      <div class="two"><label>Host<input name="host" value="${esc(x.host || '')}" placeholder="es-node1.operador.local" required></label>
+        <label>Puerto<input name="port" type="number" value="${esc(x.port || 22)}"></label></div>
+      <div class="two"><label>Usuario<input name="user" value="${esc(x.user || '')}" required></label>
+        <label>Autenticación<select name="auth"><option value="key" ${x.auth !== 'password' ? 'selected' : ''}>Clave / agente SSH</option><option value="password" ${x.auth === 'password' ? 'selected' : ''}>Contraseña</option></select></label></div>
+      <label>Clave privada (opcional)<input name="identity" value="${esc(x.identity || '')}" placeholder="~/.ssh/id_ed25519 (vacío = agente / ~/.ssh/config)"></label>
+      <label>Jump host / bastión (opcional)<input name="jump" value="${esc(x.jump || '')}" placeholder="usuario@bastion:22"></label>
+      <label>Rutas de logs (una por línea, admite * ? [ ])<textarea name="paths" placeholder="/var/log/entitlement/es.log*&#10;/opt/es/logs/access-*.log">${esc((x.paths || []).join('\n'))}</textarea></label>
+      <div class="hint">La contraseña nunca se guarda: se pide al conectar y la conexión SSH se mantiene abierta hasta 8 h.</div>
+      <div class="row"><button class="btn primary" type="submit">Guardar</button></div></form>`;
+    openDrawer();
+  }
+
+  function connectForm(x) {
+    $('#drawer-title').innerHTML = `<b>Conectar a ${esc(x.name)}</b><div class="mono dim" style="font-size:12px;margin-top:4px">${esc(x.user)}@${esc(x.host)}:${x.port}</div>`;
+    $('#drawer-tabs').hidden = true;
+    $('#drawer-body').innerHTML = `<form class="form" id="connect-form"><input type="hidden" name="id" value="${esc(x.id)}">
+      <label>Contraseña SSH<input name="password" type="password" autocomplete="off" required autofocus></label>
+      <div class="hint">Se usa una sola vez para abrir la sesión SSH y no se almacena.</div>
+      <div class="row"><button class="btn primary" type="submit">Conectar</button></div></form>`;
+    openDrawer();
+    setTimeout(() => { const i = $('#connect-form input[name=password]'); if (i) i.focus(); }, 50);
+  }
+
+  async function pollJob(id, label) {
+    const t0 = Date.now();
+    for (;;) {
+      const j = await api(`/api/jobs?id=${encodeURIComponent(id)}`);
+      showProgress({ phase: 'parse', label, bytesDone: j.bytes, bytesTotal: Math.max(j.total, 1), filesDone: j.files.length, filesTotal: j.files.length + (j.status === 'running' ? 1 : 0), events: 0, ms: Date.now() - t0, current: [], noCancel: true });
+      if (j.status !== 'running') { if (j.status === 'error') throw new Error(j.error); return j; }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+
+  /** Download (only new bytes) and analyse the given remote paths of each source. plan: [{ sid, paths }] */
+  async function syncAndLoad(plan, { quiet = false } = {}) {
+    if (st.busy) { if (!quiet) toast('Espera a que termine la carga en curso'); return; }
+    st.busy = true;
+    updateChrome();
+    try {
+      const remotes = [];
+      for (const { sid, paths, finals } of plan) {
+        if (!paths.length) continue;
+        const { job } = await api('/api/sources/sync', { id: sid, paths });
+        const j = await pollJob(job, 'Descargando');
+        for (const f of j.files) if (f.cache) remotes.push({ key: loadedKey(sid, f.cache), url: f.url, name: f.name, size: f.size, gz: f.gz, sid, cache: f.cache, final: !!(finals && finals.has(f.path)) });
+      }
+      if (!remotes.length) return;
+      const r = await ask('add', { remotes });
+      st.lastRefresh = Date.now();
+      setSummary(r.summary, true);
+      const errs = r.errors.map((x) => `${x.name}: ${x.error}`);
+      if (errs.length) toast('Errores: ' + errs.join(' · '), true);
+      else if (!quiet || r.newEvents) toast(`+${fmt(r.newEvents)} eventos nuevos${r.added.length ? ` de ${r.added.length} fichero(s)` : ''}`);
+    } finally {
+      st.busy = false;
+      $('#progress').hidden = true;
+      updateChrome();
+    }
+  }
+
+  /** "Actualizar": check every source with files under analysis and bring what is new. */
+  async function refreshAll({ quiet = false } = {}) {
+    if (st.refreshing || st.busy) return;
+    const live = loadedRemote();
+    const sids = [...new Set([...live.values()].map((f) => f.sid))];
+    if (!sids.length) { if (!quiet) toast('No hay ficheros de servidores SSH en análisis'); return; }
+    st.refreshing = true; updateLiveText();
+    try {
+      const plan = [];
+      for (const sid of sids) {
+        const status = await api(`/api/sources/files?id=${encodeURIComponent(sid)}`);
+        st.srcStatus[sid] = status;
+        const finals = new Set();
+        const paths = status.files.filter((f) => {
+          const rec = live.get(loadedKey(sid, f.cache));
+          // rotated away, or idle for 10 min: nothing more will come, flush what was held back
+          if (rec && !rec.closed && (f.renamedFrom || (f.state === 'synced' && Date.now() / 1000 - f.mtime > 600))) { finals.add(f.path); return true; }
+          if (f.state === 'synced') return false;
+          if (rec) return true;
+          return st.autoNew && !f.gz && (f.state === 'new' || f.state === 'rotated');
+        }).map((f) => f.path);
+        plan.push({ sid, paths, finals });
+      }
+      if (plan.some((p) => p.paths.length)) { await syncAndLoad(plan, { quiet }); for (const sid of sids) delete st.srcStatus[sid]; }
+      else { st.lastRefresh = Date.now(); if (!quiet) toast('Todo al día: no hay datos nuevos en los servidores'); }
+    } catch (err) {
+      toast('Actualización: ' + err.message, true);
+    } finally {
+      st.refreshing = false;
+      updateLiveText();
+      if (st.view === 'sources') render();
+    }
+  }
+  let autoTimer = null;
+  function scheduleAuto() {
+    clearInterval(autoTimer);
+    if (st.autoMs) autoTimer = setInterval(() => refreshAll({ quiet: true }), st.autoMs);
+  }
+
+  // ----- incidents view -----
+  async function renderIncidents(v, gen) {
+    loading(v);
+    const f = st.inc;
+    const r = await ask('incidents', { from: f.from, to: f.to, minSev: f.minSev, code: f.code, q: st.q, limit: 300 });
+    if (stale(gen)) return;
+    const series = r.top.map((code, i) => ({ label: (r.codes.find((c) => c.code === code) || {}).title || code, color: PALETTE[i % PALETTE.length] }))
+      .concat([{ label: 'Otros', color: '#5d6590' }]);
+    const devs = new Set(r.rows.map((x) => x.dev)).size;
+    v.innerHTML = `
+      <div class="filters">
+        ${seg('incsev', [['3', 'Errores y críticos'], ['2', 'Incluir avisos'], ['4', 'Solo críticos']], String(f.minSev))}
+        <span class="chip">${fmt(r.total)} incidencias</span>
+        ${r.range ? `<span class="chip">${esc(time(r.range.from, true))} → ${esc(time(r.range.to, true))}</span>` : ''}
+        ${f.stack.length ? '<button class="btn sm" data-act="inc-back">⤺ Reducir zoom</button><button class="btn sm ghost" data-act="inc-reset">Ver todo</button>' : ''}
+        ${st.q ? `<span class="chip">filtro: ${esc(st.q)}</span>` : ''}
+      </div>
+      <div class="card"><h3>Incidencias en el tiempo <span class="sub">clic en una barra para ampliar ese periodo</span></h3>
+        ${C.stacked(r.buckets, series)}
+        <div class="legend">${r.codes.slice(0, 12).map((c) => { const i = r.top.indexOf(c.code); return `<span class="b n chip-tog ${f.code === c.code ? 'on' : ''}" data-inc-code="${esc(c.code)}"><i style="--c:${i < 0 ? '#5d6590' : PALETTE[i % PALETTE.length]}"></i>${esc(c.title)} <b>${fmt(c.count)}</b></span>`; }).join('')}</div>
+      </div>
+      <div class="card mt"><h3>Detalle ${f.code ? `· ${esc(f.code)} <a class="info" style="cursor:pointer;text-transform:none" data-inc-code="${esc(f.code)}">quitar filtro</a>` : ''} <span class="sub">${r.rows.length < r.total ? `últimas ${r.rows.length} · ` : ''}${devs} dispositivo(s)</span></h3>
+        <div class="tbl-wrap" style="max-height:60vh"><table><thead><tr><th></th><th>Hora</th><th>Teléfono</th><th>Dispositivo</th><th>Servicio</th><th>Incidencia</th><th>Falló en</th><th>HTTP</th><th></th></tr></thead>
+        <tbody>${r.rows.map((x) => `<tr data-ev="${x.id}"><td><span class="dot ${x.sev}"></span></td><td class="mono dim">${esc(time(x.ts))}</td>
+          <td class="mono">${x.tel ? esc(mask(x.tel)) : '<span class="dim">—</span>'}</td><td class="mono trunc" style="max-width:170px">${esc(dev(x.dev))}</td>
+          <td>${x.apps.slice(0, 3).map(appChip).join(' ')}</td><td class="trunc ${x.sev}" style="max-width:260px" title="${esc(x.title)}">${esc(x.title)}</td>
+          <td><span class="b warn">${esc(x.failAt)}</span></td><td>${httpBadge(x.st)}</td>
+          <td><button class="btn sm ghost" data-flowdev="${x.flowId}|${esc(x.dev)}">Flujo →</button></td></tr>`).join('')}</tbody></table>
+        ${!r.rows.length ? '<div class="empty-mini">✔ Sin incidencias</div>' : ''}</div></div>`;
+  }
+
+  // ----- counters (grep rules) view -----
+  const PRESETS = [
+    { name: 'HTTP 5xx', pattern: 'HTTP/1\\.[01]" ?5\\d\\d|HTTP/1\\.[01] 5\\d\\d|status[=:]"?5\\d\\d', flags: '' },
+    { name: 'Token caducado (511)', pattern: '\\b511\\b', flags: '' },
+    { name: 'Líneas ERROR', pattern: '\\bERROR\\b', flags: '' },
+    { name: 'Timeouts', pattern: 'time[ -]?out', flags: 'i' },
+    { name: 'Peticiones por AppID', pattern: 'app=(ap\\d{4})', flags: '', group: 1 },
+    { name: 'Operaciones ODSA', pattern: 'operation=(\\w+)', flags: '', group: 1 },
+    { name: 'EntitlementStatus ≠ 1', pattern: 'EntitlementStatus"? value="([02-9])"', flags: '', group: 1 },
+    { name: 'Por fabricante', pattern: 'terminal_vendor=([^&\\s]+)', flags: '', group: 1 }
+  ];
+  async function pushRules() {
+    localStorage.setItem('eslens.rules', JSON.stringify(st.rules));
+    updateChrome();
+    st.busy = true;
+    try { await ask('rules', { rules: st.rules }); } finally { st.busy = false; $('#progress').hidden = true; }
+    render();
+  }
+  async function renderCounters(v, gen) {
+    loading(v);
+    const r = await ask('counters', {});
+    if (stale(gen)) return;
+    const series = r.rules.map((x, i) => ({ label: x.name, color: x.color || PALETTE[i % PALETTE.length], values: r.series[x.id] || [] }));
+    const ed = st.editRule || {};
+    v.innerHTML = `
+      <div class="grid g-2">
+        <div class="card"><h3>Evolución <span class="sub">${r.range ? `${esc(time(r.range.from, true))} → ${esc(time(r.range.to, true))} · intervalo ${dur(r.range.bucketMs)}` : ''}</span></h3>
+          ${r.rules.length ? C.lines(r.buckets, series) : '<div class="empty-mini">Define un contador para ver su evolución</div>'}
+          <div class="legend">${series.map((x) => `<span><i style="--c:${esc(x.color)}"></i>${esc(x.label)}</span>`).join('')}</div>
+          ${r.rules.length ? '<div class="row mt"><button class="btn sm ghost" data-act="counters-csv">⇩ CSV de la serie</button></div>' : ''}
+        </div>
+        <div class="card"><h3>${ed.id ? 'Editar contador' : 'Nuevo contador'} <span class="sub">como un grep, pero con gráfica</span></h3>
+          <form class="form" id="rule-form">
+            <input type="hidden" name="id" value="${esc(ed.id || '')}">
+            <label>Nombre<input name="name" value="${esc(ed.name || '')}" placeholder="p.ej. 503 del ES" required></label>
+            <label>Expresión regular (sobre cada línea)<input name="pattern" class="mono" value="${esc(ed.pattern || '')}" placeholder="HTTP/1\\.1 503|Service Unavailable" required></label>
+            <div class="two eq"><label>Agrupar por ( ) nº<input name="group" type="number" min="0" max="9" value="${esc(ed.group || 0)}" title="Número de grupo de captura de la regex; 0 = no agrupar"></label>
+              <label>Opciones<select name="flags"><option value="">Distingue mayúsculas</option><option value="i" ${ed.flags === 'i' ? 'selected' : ''}>Ignorar mayúsculas</option></select></label></div>
+            <div class="row"><button class="btn primary" type="submit">${ed.id ? 'Guardar' : 'Añadir'}</button>${ed.id ? '<button class="btn ghost" type="button" data-act="rule-cancel">Cancelar</button>' : ''}</div>
+          </form>
+          <div class="section-t">Plantillas</div>
+          <div class="row" style="flex-wrap:wrap">${PRESETS.map((p, i) => `<button class="btn sm ghost" data-preset="${i}">${esc(p.name)}</button>`).join('')}</div>
+        </div>
+      </div>
+      <div class="card mt"><h3>Contadores <span class="sub">se recalculan sobre todos los ficheros al añadirlos o editarlos, y se actualizan en vivo</span></h3>
+        ${r.rules.map((x, i) => `<div class="rule"><span class="dot" style="background:${esc(series[i].color)}"></span>
+          <div><b>${esc(x.name)}</b> <span class="b n">${fmt(x.n)}</span>${x.nots ? ` <span class="dim" title="Coincidencias sin marca temporal">(${fmt(x.nots)} sin hora)</span>` : ''}<div><code>${esc(x.pattern)}</code>${x.flags ? ' <span class="dim">/i</span>' : ''}${x.group ? ` <span class="dim">· agrupa por $${x.group}</span>` : ''}</div>
+            ${x.groups.length ? `<div class="mt">${C.hbars(x.groups.slice(0, 8).map(([k, n]) => ({ label: k, value: n, color: series[i].color })))}</div>` : ''}</div>
+          <button class="btn sm ghost" data-rule-edit="${esc(x.id)}">Editar</button><button class="btn sm ghost" data-rule-del="${esc(x.id)}">🗑</button></div>`).join('') || '<div class="empty-mini">Aún no hay contadores. Usa una plantilla o escribe tus greps habituales.</div>'}
+      </div>`;
+    st.countersData = r;
+  }
+
   // ----- decoder -----
   const EXAMPLES = {
     url: 'GET /?terminal_id=356938035643809&terminal_vendor=GO&terminal_model=Pixel%209&terminal_sw_version=AP4A&app=ap2006&vers=1&entitlement_version=11.0&operation=ManageSubscription&operation_type=0&companion_terminal_id=359876543210987&companion_terminal_service=SharedNumber&token=a1b2c3d4e5f6 HTTP/1.1',
@@ -606,6 +900,7 @@
 
     document.addEventListener('click', async (e) => {
       const t = e.target;
+      try { if (await clickExtra(t)) return; } catch (err) { toast(err.message, true); return; }
       const evEl = t.closest('[data-ev]');
       if (evEl) { openEvent(evEl.dataset.ev); return; }
       const loc = t.closest('[data-local]');
@@ -628,7 +923,9 @@
       const sg = t.closest('.seg button');
       if (sg) {
         const k = sg.parentElement.dataset.seg, val = sg.dataset.v;
-        if (k === 'out') st.fFlow.out = val; else if (k === 'ffam') st.fFlow.fam = val; else st.fEv[k] = val;
+        if (k === 'out') st.fFlow.out = val; else if (k === 'ffam') st.fFlow.fam = val;
+        else if (k === 'incsev') { st.inc.minSev = +val; st.inc.code = null; }
+        else st.fEv[k] = val;
         st.evLimit = PAGE; render(); return;
       }
       const g = t.closest('[data-go]'); if (g) { go(g.dataset.go); return; }
@@ -671,6 +968,122 @@
     });
   }
 
+  // ----- handlers for incidents / counters / sources -----
+  async function clickExtra(t) {
+    const fd = t.closest('[data-flowdev]');
+    if (fd) {
+      const [fid, dv] = fd.dataset.flowdev.split('|');
+      st.selFlow = +fid; st.fFlow = { out: 'all', fam: 'all' };
+      st.q = dv.split(':').pop(); $('#q').value = st.q;
+      go('flows');
+      return true;
+    }
+    const z = t.closest('[data-zoom]');
+    if (z && st.view === 'incidents') {
+      const [a, b] = z.dataset.zoom.split(',').map(Number);
+      st.inc.stack.push({ from: st.inc.from, to: st.inc.to });
+      st.inc.from = a; st.inc.to = b;
+      render();
+      return true;
+    }
+    const ic = t.closest('[data-inc-code]');
+    if (ic) { st.inc.code = st.inc.code === ic.dataset.incCode ? null : ic.dataset.incCode; render(); return true; }
+    const act = t.closest('[data-act]');
+    if (act) {
+      const a = act.dataset.act;
+      if (a === 'inc-back') { const p = st.inc.stack.pop(); st.inc.from = p.from; st.inc.to = p.to; render(); return true; }
+      if (a === 'inc-reset') { st.inc.stack = []; st.inc.from = st.inc.to = null; render(); return true; }
+      if (a === 'rule-cancel') { st.editRule = null; render(); return true; }
+      if (a === 'counters-csv' && st.countersData) {
+        const r = st.countersData;
+        const lines = [['timestamp', ...r.rules.map((x) => x.name)].map((x) => `"${String(x).replace(/"/g, '""')}"`).join(',')];
+        r.buckets.forEach((ts, i) => lines.push([new Date(ts).toISOString(), ...r.rules.map((x) => (r.series[x.id] || [])[i] || 0)].join(',')));
+        download(`eslens-contadores-${stamp()}.csv`, new Blob([lines.join('\n') + '\n'], { type: 'text/csv' }));
+        return true;
+      }
+    }
+    const pr = t.closest('[data-preset]');
+    if (pr) { const p = PRESETS[+pr.dataset.preset]; st.editRule = Object.assign({ group: 0 }, p, { id: '' }); render(); return true; }
+    const re = t.closest('[data-rule-edit]');
+    if (re) { st.editRule = st.rules.find((x) => x.id === re.dataset.ruleEdit) || null; render(); return true; }
+    const rd = t.closest('[data-rule-del]');
+    if (rd) { st.rules = st.rules.filter((x) => x.id !== rd.dataset.ruleDel); await pushRules(); return true; }
+    const ss = t.closest('[data-src-sel]');
+    if (ss && !t.closest('button')) { st.selSource = ss.dataset.srcSel; render(); return true; }
+    const sa = t.closest('[data-src-act]');
+    if (sa) {
+      const a = sa.dataset.srcAct, id = sa.dataset.id;
+      const getSrc = async () => (await api('/api/sources')).sources.find((x) => x.id === id);
+      if (a === 'new') sourceForm(null);
+      else if (a === 'edit') sourceForm(await getSrc());
+      else if (a === 'delete') {
+        if (confirm('¿Eliminar este servidor? (los ficheros ya analizados se mantienen hasta que los quites)')) { await api('/api/sources/delete', { id }); delete st.srcStatus[id]; render(); }
+      } else if (a === 'connect') {
+        const x = await getSrc();
+        if (x.auth === 'password') connectForm(x);
+        else { toast('Conectando…'); await api('/api/sources/connect', { id }); delete st.srcStatus[id]; render(); }
+      } else if (a === 'disconnect') { await api('/api/sources/disconnect', { id }); delete st.srcStatus[id]; render(); }
+      else if (a === 'status') { delete st.srcStatus[id]; render(); }
+      else if (a === 'pick-active' || a === 'pick-all') $$('.src-pick').forEach((c) => { c.checked = a === 'pick-all' || !c.value.endsWith('.gz'); });
+      else if (a === 'sync') {
+        const paths = $$('.src-pick').filter((c) => c.checked).map((c) => c.value);
+        if (!paths.length) { toast('Selecciona al menos un fichero'); return true; }
+        await syncAndLoad([{ sid: id, paths }]);
+        delete st.srcStatus[id];
+        if (st.view === 'sources') render();
+      } else if (a === 'clear-cache') {
+        if (confirm('¿Borrar la copia local de los logs de este servidor? Se volverán a descargar enteros la próxima vez.')) { await api('/api/sources/clear-cache', { id }); delete st.srcStatus[id]; render(); }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function bindExtra() {
+    document.addEventListener('submit', async (e) => {
+      const f = e.target;
+      const fid = f.getAttribute('id');  // not f.id: an <input name="id"> shadows it
+      if (!['src-form', 'connect-form', 'rule-form'].includes(fid)) return;
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(f).entries());
+      try {
+        if (fid === 'src-form') {
+          data.paths = data.paths.split('\n').map((x) => x.trim()).filter(Boolean);
+          if (!data.id) delete data.id;
+          const { source } = await api('/api/sources/save', data);
+          st.selSource = source.id; delete st.srcStatus[source.id];
+          closeDrawer(); render();
+          toast('Servidor guardado. Pulsa Conectar.');
+        } else if (fid === 'connect-form') {
+          f.querySelector('button').disabled = true;
+          await api('/api/sources/connect', { id: data.id, password: data.password });
+          f.reset();
+          closeDrawer(); delete st.srcStatus[data.id]; render();
+          toast('Conectado');
+        } else {
+          try { new RegExp(data.pattern, data.flags); } catch (err) { toast('Expresión regular no válida: ' + err.message, true); return; }
+          const rule = { id: data.id || 'r' + Date.now().toString(36), name: data.name.trim(), pattern: data.pattern, flags: data.flags, group: +data.group || 0 };
+          const i = st.rules.findIndex((x) => x.id === rule.id);
+          if (i >= 0) { rule.color = st.rules[i].color; st.rules[i] = rule; } else { rule.color = PALETTE[st.rules.length % PALETTE.length]; st.rules.push(rule); }
+          st.editRule = null;
+          await pushRules();
+        }
+      } catch (err) {
+        toast(err.message, true);
+        const b = f.querySelector('button[disabled]'); if (b) b.disabled = false;
+      }
+    });
+    document.addEventListener('change', (e) => {
+      if (e.target.id === 'auto-new') { st.autoNew = e.target.checked; localStorage.setItem('eslens.autoNew', st.autoNew ? '1' : '0'); }
+      if (e.target.id === 'live-auto') { st.autoMs = +e.target.value; localStorage.setItem('eslens.autoMs', String(st.autoMs)); scheduleAuto(); updateLiveText(); }
+    });
+    $('#live-auto').value = String(st.autoMs);
+    $('#live-refresh').addEventListener('click', () => refreshAll());
+    setInterval(updateLiveText, 5000);
+    scheduleAuto();
+    if (st.rules.length) ask('rules', { rules: st.rules }).catch(() => {});
+  }
+
   async function init() {
     try {
       const r = await fetch('/api/me', { credentials: 'same-origin' });
@@ -679,6 +1092,8 @@
       $('#me').textContent = user; $('#avatar').textContent = (user || '?')[0];
     } catch { /* offline/static preview */ }
     bind();
+    bindExtra();
+    updateChrome();
     render();
   }
   init();

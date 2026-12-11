@@ -42,7 +42,7 @@ const internF = (ids) => {
   if (!v) { v = Object.freeze(ids); fSets.set(k, v); }
   return v;
 };
-const INTERNED = ['op', 'm', 'path', 'ip', 'imei', 'imsi', 'plmn', 'ven', 'mdl', 'adev', 'xid', 'aa', 'rl', 'rs', 'pl'];
+const INTERNED = ['tel', 'op', 'm', 'path', 'ip', 'imei', 'imsi', 'plmn', 'ven', 'mdl', 'adev', 'xid', 'aa', 'rl', 'rs', 'pl'];
 
 function internDef(f) {
   const k = [f.sev, f.code, f.title, f.detail, f.fix, f.spec].join('\u0001');
@@ -56,12 +56,17 @@ function internDef(f) {
 }
 
 // ---------- ingestion ----------
+// File records: local File objects or remote cache descriptors { remote, key, url, name, size, sid, cache }.
+// Remote (live) files keep a resume state so each refresh only parses the appended bytes.
+const counts = new Map();  // ruleId -> { n, nots, t: Map(minute -> n), g: Map(value -> n) }
+let rules = [];
+
 function filesMeta() {
-  return files.filter((f) => f.status !== 'removed').map(({ file, ...m }) => m);
+  return files.filter((f) => f.status !== 'removed').map(({ file, tail, ...m }) => m);
 }
 
 function summary() {
-  return { stats, files: filesMeta(), events: events.length, flows: flows.length, busy };
+  return { stats, files: filesMeta(), events: events.length, flows: flows.length, busy, rules: rules.length };
 }
 
 function poolSize(n) {
@@ -69,116 +74,230 @@ function poolSize(n) {
   return Math.max(1, Math.min(n, hw - 1, 8));
 }
 
-async function addFiles(list, post) {
-  if (busy) throw new Error('Ya hay una carga en curso');
-  busy = true; cancelRequested = false;
-  const known = new Set(files.filter((f) => f.status !== 'removed').map((f) => `${f.name}|${f.size}`));
-  const jobs = [];
-  const skipped = [];
-  for (const file of list) {
-    const key = `${file.name}|${file.size}`;
-    if (known.has(key)) { skipped.push(file.name); continue; }
-    known.add(key);
-    const rec = { fi: files.length, file, name: file.name, size: file.size, lastModified: file.lastModified, status: 'queued', events: 0, bytes: 0 };
-    files.push(rec);
-    jobs.push(rec);
+function mergeCounters(obj) {
+  if (!obj) return;
+  for (const [id, r] of Object.entries(obj)) {
+    if (!rules.some((x) => x.id === id)) continue;
+    let c = counts.get(id);
+    if (!c) counts.set(id, (c = { n: 0, nots: 0, t: new Map(), g: new Map() }));
+    c.n += r.n; c.nots += r.nots;
+    for (const [k, v] of r.t) c.t.set(k, (c.t.get(k) || 0) + v);
+    for (const [k, v] of r.g) if (c.g.has(k) || c.g.size < 5000) c.g.set(k, (c.g.get(k) || 0) + v);
   }
-  const staged = new Map(jobs.map((r) => [r.fi, []]));
-  const localDefs = new Map(jobs.map((r) => [r.fi, []]));
-  const totalBytes = jobs.reduce((n, r) => n + r.size, 0);
+}
+
+/** Run jobs [{ rec, total, msg }] on a pool of parse workers (or inline when nested workers are unavailable). */
+async function runPool(jobs, post, onMessage, phaseLabel) {
   const t0 = Date.now();
+  const totalBytes = jobs.reduce((n, j) => n + j.total, 0);
   let lastPost = 0;
   const progress = (force) => {
     const now = Date.now();
     if (!force && now - lastPost < 250) return;
     lastPost = now;
-    const done = jobs.reduce((n, r) => n + Math.min(r.bytes, r.size), 0);
     post({
-      type: 'progress', phase: 'parse', bytesDone: done, bytesTotal: totalBytes, ms: now - t0,
-      filesDone: jobs.filter((r) => r.status === 'ready' || r.status === 'error').length, filesTotal: jobs.length,
-      events: jobs.reduce((n, r) => n + r.events, 0), current: jobs.filter((r) => r.status === 'parsing').map((r) => r.name)
+      type: 'progress', phase: 'parse', label: phaseLabel, ms: now - t0, bytesTotal: totalBytes,
+      bytesDone: jobs.reduce((n, j) => n + Math.min(j.bytes || 0, j.total), 0),
+      filesDone: jobs.filter((j) => j.done).length, filesTotal: jobs.length,
+      events: jobs.reduce((n, j) => n + (j.events || 0), 0), current: jobs.filter((j) => j.running).map((j) => j.rec.name)
     });
   };
-
-  const receive = (fi, evs, defs) => {
-    const map = localDefs.get(fi);
-    for (const [li, def] of defs) map[li] = internDef(def);
-    const out = staged.get(fi);
-    for (const e of evs) {
-      e.fi = fi;
-      for (let i = 0; i < e.f.length; i++) e.f[i] = map[e.f[i]];
-      e.f = internF(e.f);
-      e.apps = internApps(e.apps);
-      for (const k of INTERNED) e[k] = intern(e[k]);
-      out.push(e);
-    }
+  const handle = (job, d) => {
+    if (d.type === 'progress') { job.bytes = d.bytes; job.events = d.events; progress(); return false; }
+    onMessage(job, d);
+    if (d.type === 'done' || d.type === 'error') { job.running = false; job.done = true; progress(true); return true; }
+    return false;
   };
-  const finish = (rec, info, error) => {
-    if (error) { rec.status = 'error'; rec.error = error; staged.set(rec.fi, []); return; }
-    if (!info) { rec.status = 'cancelled'; return; }
-    Object.assign(rec, { status: 'ready', gz: info.gz, mode: info.mode, format: info.format, lines: info.lines, events: info.events, ms: info.ms, bytes: rec.size });
-  };
-
-  const queue = jobs.slice().sort((a, b) => b.size - a.size);
-  const nested = typeof Worker !== 'undefined';
+  const queue = jobs.slice().sort((a, b) => b.total - a.total);
   progress(true);
-
-  if (nested) {
+  if (typeof Worker !== 'undefined') {
     await Promise.all(Array.from({ length: poolSize(queue.length) }, () => new Promise((resolve) => {
       const w = new Worker('parse-worker.js');
       activeWorkers.push(w);
       const next = () => {
-        const rec = queue.shift();
-        if (!rec || cancelRequested) { w.terminate(); resolve(); return; }
-        rec.status = 'parsing';
-        w.onmessage = (e) => {
-          const d = e.data;
-          if (d.type === 'batch') receive(d.fi, d.events, d.defs);
-          else if (d.type === 'progress') { rec.bytes = d.bytes; rec.events = d.events; progress(); }
-          else if (d.type === 'done') { finish(rec, d.info); progress(true); next(); }
-          else if (d.type === 'error') { finish(rec, null, d.error); progress(true); next(); }
-        };
-        w.onerror = (err) => { err.preventDefault(); finish(rec, null, err.message || 'Error en el parser'); next(); };
-        w.postMessage({ type: 'ingest', fi: rec.fi, file: rec.file });
+        const job = queue.shift();
+        if (!job || cancelRequested) { w.terminate(); resolve(); return; }
+        job.running = true;
+        w.onmessage = (e) => { if (handle(job, e.data)) next(); };
+        w.onerror = (err) => { err.preventDefault(); handle(job, { type: 'error', error: err.message || 'Error en el parser' }); next(); };
+        w.postMessage(job.msg);
       };
       next();
     })));
     activeWorkers = [];
   } else {
-    for (const rec of queue) {
+    for (const job of queue) {
       if (cancelRequested) break;
-      rec.status = 'parsing';
+      job.running = true;
+      const m = job.msg;
       try {
-        const info = await I.ingestFile(rec.file, {
-          onBatch: (evs, defs) => receive(rec.fi, evs, defs),
-          onProgress: (b, n) => { rec.bytes = b; rec.events = n; progress(); },
-          shouldStop: () => cancelRequested
-        });
-        if (info) finish(rec, info);
-      } catch (err) { finish(rec, null, String(err.message || err)); }
+        if (m.type === 'grep') {
+          const counters = await I.grepFile(m.file, m.rules, m.upTo, { onProgress: (b) => handle(job, { type: 'progress', bytes: b, events: 0 }), shouldStop: () => cancelRequested });
+          handle(job, { type: 'done', info: counters ? { counters } : null });
+        } else {
+          const info = await I.ingestFile(m.file, Object.assign({}, m.opts, {
+            onBatch: (evs, defs) => handle(job, { type: 'batch', events: evs, defs }),
+            onProgress: (b, n) => handle(job, { type: 'progress', bytes: b, events: n }),
+            shouldStop: () => cancelRequested
+          }));
+          handle(job, { type: 'done', info });
+        }
+      } catch (err) { handle(job, { type: 'error', error: String(err.message || err) }); }
     }
   }
+}
 
-  if (cancelRequested) {
-    for (const r of jobs) r.status = 'removed';
+const srcOf = (rec) => (rec.remote ? rec.desc : rec.file);
+
+async function addFiles({ files: list = [], remotes = [] }, post) {
+  if (busy) throw new Error('Ya hay una carga en curso');
+  busy = true; cancelRequested = false;
+  try {
+    const live = files.filter((f) => f.status !== 'removed');
+    const known = new Set(live.map((f) => f.key));
+    const jobs = [], skipped = [], unchanged = [];
+    const newJob = (rec, opts, total, incremental = false) => {
+      const job = { rec, total, staged: [], defs: [], incremental, msg: { type: 'ingest', fi: rec.fi, file: srcOf(rec), opts: Object.assign(opts, { rules }) } };
+      jobs.push(job);
+    };
+    for (const file of list) {
+      const key = `${file.name}|${file.size}`;
+      if (known.has(key)) { skipped.push(file.name); continue; }
+      known.add(key);
+      const rec = { fi: files.length, key, file, remote: false, name: file.name, size: file.size, status: 'queued', events: 0 };
+      files.push(rec);
+      newJob(rec, { hold: false }, file.size);
+    }
+    for (const desc of remotes) {
+      const d = Object.assign({ remote: true }, desc);
+      const existing = live.find((f) => f.key === d.key);
+      if (existing) {
+        // `final`: the file was rotated away, nothing more will be appended -> flush what was held back
+        const close = d.final && !existing.closed;
+        if (existing.status !== 'ready' || existing.gz || (d.size <= existing.size && !close)) { unchanged.push(d.name); continue; }
+        existing.pendingDesc = d;
+        const t = existing.tail;
+        newJob(existing, { from: t.resumeAt, mode: existing.mode, startLine: t.resumeLine, skip: t.emitted, hold: !close, countFrom: t.countedTo }, Math.max(1, d.size - t.resumeAt), true);
+        if (close) existing.closing = true;
+        // the worker must read the grown file
+        jobs[jobs.length - 1].msg.file = d;
+        continue;
+      }
+      known.add(d.key);
+      const rec = { fi: files.length, key: d.key, desc: d, remote: true, sid: d.sid, cache: d.cache, name: d.name, size: d.size, status: 'queued', events: 0 };
+      files.push(rec);
+      newJob(rec, { hold: !d.gz }, d.size);
+    }
+
+    await runPool(jobs, post, (job, d) => {
+      if (d.type === 'batch') {
+        const map = job.defs;
+        for (const [li, def] of d.defs) map[li] = internDef(def);
+        for (const e of d.events) {
+          e.fi = job.rec.fi;
+          for (let i = 0; i < e.f.length; i++) e.f[i] = map[e.f[i]];
+          e.f = internF(e.f);
+          e.apps = internApps(e.apps);
+          for (const k of INTERNED) e[k] = intern(e[k]);
+          job.staged.push(e);
+        }
+      } else if (d.type === 'done') {
+        job.info = d.info;
+      } else if (d.type === 'error') {
+        job.error = d.error;
+      }
+    }, 'Procesando');
+
+    if (cancelRequested) {
+      for (const j of jobs) if (!j.incremental) j.rec.status = 'removed';
+      return { cancelled: true, summary: summary() };
+    }
+
+    post({ type: 'progress', phase: 'analyze', events: events.length + jobs.reduce((n, j) => n + j.staged.length, 0) });
+    const fresh = [];
+    for (const j of jobs) {
+      const rec = j.rec, info = j.info;
+      if (j.error || !info) {
+        if (!j.incremental) { rec.status = j.error ? 'error' : 'cancelled'; rec.error = j.error; }
+        else rec.error = j.error;
+        continue;
+      }
+      for (const e of j.staged) fresh.push(e);
+      mergeCounters(info.counters);
+      if (j.incremental) {
+        rec.desc = rec.pendingDesc; rec.size = rec.desc.size; rec.name = rec.desc.name;
+        rec.events += info.events; rec.lines = Math.max(rec.lines || 0, info.resumeLine || info.lines || 0); rec.updated = Date.now();
+        if (rec.closing) { rec.closed = true; delete rec.closing; }
+      } else {
+        Object.assign(rec, { status: 'ready', gz: info.gz, mode: info.mode, format: info.format, lines: info.resumeLine || info.lines, events: info.events, ms: info.ms, updated: Date.now() });
+      }
+      delete rec.pendingDesc; delete rec.error;
+      rec.tail = info.resumeAt != null
+        ? { resumeAt: info.resumeAt, resumeLine: info.resumeLine, emitted: info.emitted, countedTo: info.countedTo }
+        : { resumeAt: info.end, resumeLine: info.lines, emitted: [], countedTo: info.end };
+    }
+    if (fresh.length) {
+      const cmp = (a, b) => (a.ts || 0) - (b.ts || 0) || a.fi - b.fi || a.ln - b.ln;
+      fresh.sort(cmp);
+      events = mergeSorted(events, fresh, cmp);
+      reanalyze();
+    }
+    return {
+      added: jobs.filter((j) => j.info && !j.error).map((j) => ({ name: j.rec.name, events: j.info.events, lines: j.rec.lines, incremental: j.incremental })),
+      errors: jobs.filter((j) => j.error).map((j) => ({ name: j.rec.name, error: j.error })),
+      skipped, unchanged, newEvents: fresh.length, summary: summary()
+    };
+  } finally {
     busy = false;
-    return { cancelled: true, summary: summary() };
   }
+}
 
-  post({ type: 'progress', phase: 'analyze', events: jobs.reduce((n, r) => n + r.events, 0) });
-  const fresh = [];
-  for (const arr of staged.values()) for (const e of arr) fresh.push(e);
-  staged.clear();
-  const cmp = (a, b) => (a.ts || 0) - (b.ts || 0) || a.fi - b.fi || a.ln - b.ln;
-  fresh.sort(cmp);
-  events = mergeSorted(events, fresh, cmp);
-  reanalyze();
-  busy = false;
-  return {
-    added: jobs.filter((r) => r.status === 'ready').map((r) => ({ name: r.name, events: r.events, lines: r.lines })),
-    errors: jobs.filter((r) => r.status === 'error').map((r) => ({ name: r.name, error: r.error })),
-    skipped, ms: Date.now() - t0, summary: summary()
-  };
+// ---------- grep-like counters ----------
+async function setRules({ rules: next }, post) {
+  if (busy) throw new Error('Espera a que termine la carga en curso');
+  const sig = (r) => `${r.pattern}\u0001${r.flags || ''}\u0001${r.group | 0}`;
+  const prev = new Map(rules.map((r) => [r.id, sig(r)]));
+  const changed = next.filter((r) => prev.get(r.id) !== sig(r));
+  for (const id of [...counts.keys()]) if (!next.some((r) => r.id === id) || changed.some((r) => r.id === id)) counts.delete(id);
+  rules = next.map((r) => ({ id: r.id, name: r.name, pattern: r.pattern, flags: r.flags || '', group: r.group | 0, color: r.color }));
+  await rescan(changed, post);
+  return queryCounters({});
+}
+
+async function rescan(list, post) {
+  const ready = files.filter((f) => f.status === 'ready');
+  if (!list.length || !ready.length) return;
+  busy = true; cancelRequested = false;
+  try {
+    const jobs = ready.map((rec) => {
+      const upTo = rec.tail ? rec.tail.countedTo : rec.size;
+      return { rec, total: rec.gz ? rec.size : upTo, msg: { type: 'grep', fi: rec.fi, file: srcOf(rec), rules: list, upTo } };
+    });
+    await runPool(jobs, post, (job, d) => { if (d.type === 'done' && d.info) mergeCounters(d.info.counters); }, 'Contando');
+  } finally {
+    busy = false;
+  }
+}
+
+function queryCounters({ from, to }) {
+  let lo = Infinity, hi = -Infinity;
+  for (const c of counts.values()) for (const k of c.t.keys()) { if (k < lo) lo = k; if (k > hi) hi = k; }
+  if (from) lo = Math.max(lo, Math.floor(from / 60000));
+  if (to) hi = Math.min(hi, Math.floor(to / 60000));
+  const out = { rules: [], buckets: [], series: {}, range: null };
+  const nb = lo <= hi ? Math.min(120, hi - lo + 1) : 0;
+  const size = nb ? Math.ceil((hi - lo + 1) / nb) : 1;
+  for (let i = 0; i < nb; i++) out.buckets.push((lo + i * size) * 60000);
+  if (nb) out.range = { from: lo * 60000, to: (hi + 1) * 60000, bucketMs: size * 60000 };
+  for (const r of rules) {
+    const c = counts.get(r.id) || { n: 0, nots: 0, t: new Map(), g: new Map() };
+    const s = new Array(nb).fill(0);
+    let inRange = 0;
+    for (const [k, v] of c.t) if (k >= lo && k <= hi) { s[Math.min(nb - 1, Math.floor((k - lo) / size))] += v; inRange += v; }
+    out.series[r.id] = s;
+    out.rules.push(Object.assign({}, r, { n: c.n, nots: c.nots, inRange, groups: [...c.g].sort((a, b) => b[1] - a[1]).slice(0, 15) }));
+  }
+  return out;
 }
 
 function mergeSorted(a, b, cmp) {
@@ -192,6 +311,7 @@ function mergeSorted(a, b, cmp) {
   return out;
 }
 
+let devTel = new Map();     // device key -> phone number seen for that device
 function reanalyze() {
   for (let i = 0; i < events.length; i++) events[i].id = i;
   flows = []; order = null; stats = null;
@@ -200,6 +320,8 @@ function reanalyze() {
   flows = r.flows;
   order = r.order;
   stats = r.stats;
+  devTel = new Map();
+  for (const e of events) if (e.tel && !devTel.has(e.dev)) devTel.set(e.dev, e.tel);
 }
 
 // ---------- queries ----------
@@ -217,11 +339,25 @@ function appsText(apps) {
   if (v === undefined) { v = apps.map((a) => a + ' ' + S.app(a).name).join(' ').toLowerCase(); appsHay.set(apps, v); }
   return v;
 }
-function tokens(q) { return q ? q.toLowerCase().split(/\s+/).filter(Boolean) : []; }
+// Digit groups separated by spaces/dots/dashes are joined, so "+34 600 11 22 33" is one token
+function tokens(q) { return q ? q.toLowerCase().replace(/(?<=[\d+])[\s.()-]+(?=[\d(])/g, '').split(/\s+/).filter(Boolean) : []; }
+const digitsCache = new Map();
+function digits(s) {
+  let v = digitsCache.get(s);
+  if (v === undefined) { v = s.replace(/\D/g, ''); if (digitsCache.size < 500000) digitsCache.set(s, v); }
+  return v;
+}
+/** Phone match tolerant to formats: +34 600 11 22 33, 0034600112233, 600112233 */
+function telMatches(tel, t) {
+  if (!tel) return false;
+  if (tel.toLowerCase().includes(t)) return true;
+  const td = t.replace(/\D/g, '');
+  return td.length >= 6 && td.length >= t.replace(/[\s+().-]/g, '').length && digits(tel).includes(td.replace(/^00/, ''));
+}
 function evMatches(e, toks) {
   if (!toks.length) return true;
   for (const t of toks) {
-    if ((e.imei && e.imei.includes(t)) || (e.imsi && e.imsi.includes(t)) || lc(e.dev).includes(t) || (e.rid && e.rid.toLowerCase().includes(t)) ||
+    if (telMatches(e.tel || devTel.get(e.dev), t) || (e.imei && e.imei.includes(t)) || (e.imsi && e.imsi.includes(t)) || lc(e.dev).includes(t) || (e.rid && e.rid.toLowerCase().includes(t)) ||
       lc(e.op).includes(t) || lc(e.path).includes(t) || (e.ip && e.ip.includes(t)) || lc(e.ven).includes(t) || lc(e.mdl).includes(t) ||
       (e.st != null && String(e.st) === t) || (e.plmn && e.plmn.includes(t)) || lc(e.adev).includes(t) || lc(e.xid).includes(t) ||
       appsText(e.apps).includes(t)) continue;
@@ -243,7 +379,7 @@ function topFinding(e) {
   for (const i of e.f) if (!best || A.SEV_RANK[F[i].sev] > A.SEV_RANK[best.sev]) best = F[i];
   return best && best.sev !== 'ok' ? { sev: best.sev, title: best.title } : null;
 }
-const row = (e) => ({ id: e.id, ts: e.ts, sev: A.SEVS[e.sev], dev: e.dev, apps: e.apps, rl: e.rl, st: e.st, lat: e.lat, top: topFinding(e) });
+const row = (e) => ({ id: e.id, ts: e.ts, sev: A.SEVS[e.sev], dev: e.dev, tel: e.tel || devTel.get(e.dev) || null, apps: e.apps, rl: e.rl, st: e.st, lat: e.lat, top: topFinding(e) });
 
 function queryEvents({ f, q, limit }) {
   const pred = evFilter(f, q);
@@ -263,7 +399,7 @@ function queryFlows({ out, fam, q, limit }) {
   return {
     total: list.length,
     cards: list.slice(0, limit).map((fl) => ({
-      id: fl.id, outcome: fl.outcome, model: fl.model, vendor: fl.vendor, device: fl.device, n: fl.n,
+      id: fl.id, outcome: fl.outcome, model: fl.model, vendor: fl.vendor, device: fl.device, tel: fl.tel || devTel.get(fl.device) || null, n: fl.n,
       durationMs: fl.durationMs, start: fl.start, apps: fl.apps.slice(0, 5), why: fl.rootCause ? fl.rootCause.title : null
     }))
   };
@@ -273,6 +409,7 @@ function queryFlow({ id }) {
   const fl = flows[id - 1];
   if (!fl) return null;
   return Object.assign({}, fl, {
+    tel: fl.tel || devTel.get(fl.device) || null,
     events: A.flowEvents({ events, order }, fl, 80).map((e) => ({ id: e.id, ts: e.ts, sev: A.SEVS[e.sev], rl: e.rl, rs: e.rs, pl: e.pl, st: e.st, lat: e.lat, ch: e.er === 1, eap: e.erc !== -1, sd: e.sd }))
   });
 }
@@ -295,7 +432,7 @@ async function queryEvent({ id }) {
   const pairs = [[c.s0, c.e0]];
   if (c.s1 >= 0) pairs.push([c.s1, c.e1]);
   if (c.rx) for (const p of c.rx) pairs.push(p);
-  const parts = await I.readRanges(rec.file, rec.gz, pairs, MAX_DETAIL_BYTES);
+  const parts = await I.readRanges(srcOf(rec), rec.gz, pairs, MAX_DETAIL_BYTES);
   const year = new Date().getUTCFullYear();
   const src = `${rec.name}:${c.ln}`;
   const evs = parts.map((p) => P.parseRecord(p.text.replace(/\r\n/g, '\n'), rec.mode, src, year));
@@ -347,28 +484,94 @@ function exportBlobs({ mask, f, q, csvOnly }) {
   return { csv, json: new Blob(jparts, { type: 'application/json' }) };
 }
 
-function removeFile({ fi }) {
+async function removeFile({ fi }, post) {
   if (busy) throw new Error('Espera a que termine la carga en curso');
   const rec = files[fi];
   if (!rec) return summary();
   rec.status = 'removed';
-  rec.file = null;
+  rec.file = null; rec.desc = null; rec.tail = null;
   events = events.filter((e) => e.fi !== fi);
   reanalyze();
+  if (rules.length) { counts.clear(); await rescan(rules, post); }
   return summary();
 }
 
 function clearAll() {
   if (busy) throw new Error('Espera a que termine la carga en curso');
   for (const f of files) { f.status = 'removed'; f.file = null; }
-  events = []; flows = []; order = null; stats = null;
+  events = []; flows = []; order = null; stats = null; counts.clear(); devTel = new Map();
   F = []; defIndex.clear(); strings.clear(); appSets.clear(); fSets.clear(); lcCache.clear(); appsHay.clear();
   return summary();
 }
 
+// ---------- incidents ----------
+const STAGE_LABEL = { auth: 'Autenticación', config: 'Configuración', eligibility: 'Elegibilidad', subscription: 'Suscripción', download: 'Descarga' };
+function primaryFinding(e, minSev) {
+  let best = null, br = -1, bs = -1;
+  for (const i of e.f) {
+    const d = F[i], r = A.SEV_RANK[d.sev];
+    if (r < minSev) continue;
+    const sp = /^(HTTP-|LAT-)/.test(d.code) ? 0 : 1;
+    if (r > br || (r === br && sp > bs)) { best = d; br = r; bs = sp; }
+  }
+  return best;
+}
+const CODE_STAGE = [[/^(EAP-|FLOW-RESYNC|FLOW-EAP|HTTP-511|HTTP-403|APPLE-.*auth)/i, 'auth'], [/Eligibility|^ENT-|^VERS-|^REQ-/, 'eligibility'],
+  [/^OP-|^SUB-|^SVC-/, 'subscription'], [/AddrStatus|TC_Status|ProvStatus/, 'config']];
+function failPoint(e, d) {
+  const fl = flows[e.fl - 1];
+  if (fl) for (const k of ['auth', 'config', 'eligibility', 'subscription', 'download']) if (fl.stages[k] === 'fail') return STAGE_LABEL[k];
+  if (d) for (const [re, k] of CODE_STAGE) if (re.test(d.code)) return STAGE_LABEL[k] + ' · ' + e.rl;
+  return e.rl;
+}
+function queryIncidents({ from, to, minSev = 3, code = null, q = '', limit = 300 }) {
+  const toks = tokens(q);
+  const idx = [];
+  const byCode = new Map();
+  for (const e of events) {
+    if (e.sev < minSev || (from && (!e.ts || e.ts < from)) || (to && (!e.ts || e.ts >= to))) continue;
+    if (toks.length && !evMatches(e, toks)) continue;
+    const d = primaryFinding(e, minSev);
+    if (!d) continue;
+    idx.push(e.id);
+    const g = byCode.get(d.code) || { code: d.code, title: d.title.replace(/\d+ ms|\(\d+s\)/g, '…'), sev: d.sev, count: 0 };
+    g.count++;
+    byCode.set(d.code, g);
+  }
+  const codes = [...byCode.values()].sort((a, b) => b.count - a.count);
+  const top = codes.slice(0, 8).map((c) => c.code);
+  let lo = from || null, hi = to || null;
+  for (const id of idx) { const t = events[id].ts; if (!t) continue; if (!from && (lo === null || t < lo)) lo = t; if (!to && (hi === null || t > hi)) hi = t; }
+  const buckets = [];
+  if (lo !== null && hi !== null) {
+    const span = Math.max(hi - lo, 60000), nb = 60, size = Math.ceil(span / nb);
+    for (let i = 0; i < nb; i++) buckets.push({ t: lo + i * size, size, values: new Array(top.length + 1).fill(0) });
+    for (const id of idx) {
+      const e = events[id];
+      if (!e.ts) continue;
+      const b = buckets[Math.min(nb - 1, Math.floor((e.ts - lo) / size))];
+      const k = top.indexOf(primaryFinding(e, minSev).code);
+      b.values[k < 0 ? top.length : k]++;
+    }
+  }
+  const rows = [];
+  for (let i = idx.length - 1; i >= 0 && rows.length < limit; i--) {
+    const e = events[idx[i]];
+    const d = primaryFinding(e, minSev);
+    if (code && d.code !== code) continue;
+    rows.push({ id: e.id, ts: e.ts, sev: d.sev, code: d.code, title: d.title, dev: e.dev, tel: e.tel || devTel.get(e.dev) || null, imei: e.imei,
+      apps: e.apps, rl: e.rl, st: e.st, failAt: failPoint(e, d), flowId: e.fl });
+  }
+  return { total: idx.length, codes, top, buckets, rows, range: lo !== null ? { from: lo, to: hi } : null };
+}
+
 // ---------- RPC ----------
 const handlers = {
-  add: (d, post) => addFiles(d.files, post),
+  add: (d, post) => addFiles(d, post),
+  refresh: (d, post) => addFiles({ remotes: d.remotes }, post),
+  rules: (d, post) => setRules(d, post),
+  counters: queryCounters,
+  incidents: queryIncidents,
   summary: () => summary(),
   events: queryEvents,
   flows: queryFlows,

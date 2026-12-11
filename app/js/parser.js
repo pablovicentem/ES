@@ -468,7 +468,17 @@
         }
         emit(ev);
       },
-      end() { while (pending.length) release(pending.shift()); }
+      end() { while (pending.length) release(pending.shift()); },
+      minStart() {
+        let m = Infinity;
+        for (const p of pending) if (p.ranges && p.ranges[0][0] < m) m = p.ranges[0][0];
+        return m;
+      },
+      minLine() {
+        let best = null;
+        for (const p of pending) if (p.ranges && (!best || p.ranges[0][0] < best.ranges[0][0])) best = p;
+        return best ? best.line : null;
+      }
     };
   }
 
@@ -515,13 +525,28 @@
   /**
    * Incremental parser: feed lines with their [start, end) offsets; emits finalized events carrying
    * `ranges` (offsets of the records that compose them) and `line`.
+   *
+   * Live tailing: `end({ hold: true })` keeps the open record and requests still waiting for their
+   * response, and returns `resumeAt` (byte offset to re-parse from on the next increment), the line
+   * number before it and the starts of events already emitted after it (pass them back as `skip`).
    */
-  function createStream(fileName, emit) {
+  function createStream(fileName, emit, opts = {}) {
     const year = new Date().getUTCFullYear();
-    const st = { mode: null, lines: 0, records: 0 };
+    const st = { mode: opts.mode || null, lines: 0, records: 0 };
     const sniff = [];
-    let n = 0, cur = null;
-    const corr = createCorrelator((ev) => emit(finalize(ev)));
+    const skip = opts.skip ? new Set(opts.skip) : null;
+    let emitted = [];
+    let n = opts.startLine || 0, cur = null;
+    const corr = createCorrelator((ev) => {
+      const s0 = ev.ranges[0][0];
+      if (skip && skip.has(s0)) return;
+      emitted.push(s0);
+      if (emitted.length > 20000) {
+        const lo = Math.min(cur ? cur.s : Infinity, corr.minStart());
+        emitted = emitted.filter((s) => s >= lo);
+      }
+      emit(finalize(ev));
+    });
 
     function record(text, s, e, num) {
       st.records++;
@@ -570,11 +595,20 @@
         }
         feed(line, s, e, n);
       },
-      end() {
+      end({ hold = false, tailAt = Infinity } = {}) {
         if (st.mode === null) decide();
-        flush();
-        corr.end();
-        return { mode: st.mode, format: st.mode === 'jsonl' ? 'JSON Lines' : 'Texto / HTTP', lines: st.lines, records: st.records };
+        const info = { mode: st.mode, format: st.mode === 'jsonl' ? 'JSON Lines' : 'Texto / HTTP', lines: st.lines, records: st.records };
+        if (!hold) {
+          flush();
+          corr.end();
+          return info;
+        }
+        // Resume from the earliest unfinished thing: open record, pending request or partial last line
+        let resumeAt = tailAt, resumeLine = n;
+        if (cur && cur.s < resumeAt) { resumeAt = cur.s; resumeLine = cur.n - 1; }
+        const ps = corr.minStart();
+        if (ps < resumeAt) { resumeAt = ps; resumeLine = corr.minLine() - 1; }
+        return Object.assign(info, { resumeAt, resumeLine, emitted: emitted.filter((s) => s >= resumeAt) });
       }
     };
   }
