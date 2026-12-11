@@ -1,1 +1,114 @@
-# ES
+# ES Lens — Entitlement Server Log Intelligence
+
+Analizador web de logs de **Entitlement Server** para eSIM y servicios de operador según
+**GSMA TS.43** (ODSA, VoLTE/VoWiFi/SMSoIP), **RCS** (GSMA RCC.14 / RCC.07) y el **Apple Entitlement Server**.
+Acceso protegido por usuario y contraseña.
+
+> 🔒 Los logs se procesan **íntegramente en el navegador** (Web Worker). El servidor sólo sirve
+> la aplicación y gestiona la autenticación: ningún log se sube ni se almacena.
+
+## Puesta en marcha
+
+Requisitos: **Python ≥ 3.9**. No hay dependencias externas.
+
+```bash
+# 1. Crea tu usuario (pide la contraseña, mínimo 12 caracteres)
+python3 manage_users.py add <usuario>
+
+# 2. Arranca el servidor
+python3 server.py                      # http://127.0.0.1:8443/login
+```
+
+Opciones del servidor:
+
+| Opción | Descripción |
+|---|---|
+| `--host 0.0.0.0` | Escuchar en todas las interfaces (por defecto sólo `127.0.0.1`) |
+| `--port 8443` | Puerto |
+| `--cert cert.pem --key key.pem` | HTTPS nativo (TLS ≥ 1.2); activa cookie `Secure` y HSTS |
+| `--secure-cookies` | Forzar cookie `Secure` cuando hay un proxy HTTPS delante |
+
+> Si expones la herramienta fuera de tu equipo, usa siempre HTTPS (`--cert/--key` o un proxy inverso).
+
+### Gestión de usuarios
+
+```bash
+python3 manage_users.py add <usuario>      # crear
+python3 manage_users.py passwd <usuario>   # cambiar contraseña
+python3 manage_users.py delete <usuario>   # eliminar (sus sesiones se invalidan al momento)
+python3 manage_users.py list               # listar
+```
+
+Los usuarios se guardan en `data/users.json` (permisos `600`, excluido de git) con hash
+**PBKDF2-SHA256, 600 000 iteraciones** y sal aleatoria. La ruta se puede cambiar con `ESLENS_USERS_FILE`.
+
+## Funcionalidades
+
+- **Dashboard**: KPIs (tasa de éxito, dispositivos, flujos, latencias p50/p95/p99, EAP-AKA), actividad
+  temporal OK/error, reparto por servicio, códigos HTTP, histograma de latencia, **embudo eSIM**
+  (Autenticación → Elegibilidad → Suscripción → Descarga de perfil), operaciones y top de problemas.
+- **Flujos por dispositivo**: correlación por IMEI / IMSI (EAP_ID) / device-id Apple / IP, stepper de
+  progreso, **causa raíz con acción recomendada** y **diagrama de secuencia** Dispositivo ⇄ ES ⇄ Core
+  (HSS/UDM, BSS, SM-DP+).
+- **Explorador de eventos** con filtros (servicio, resultado, severidad), búsqueda global (`/`) y
+  detalle de cada intercambio: parámetros explicados según TS.43, árbol de `characteristic`,
+  estados coloreados y log original.
+- **Decodificador EAP-AKA / AKA'** byte a byte (RFC 4187 / RFC 5448): Challenge, Sync-Failure
+  (AT_AUTS), Authentication-Reject, Notification, Client-Error…
+- **Diagnóstico** con reglas sobre HTTP 400/403/511/5xx, EAP, EntitlementStatus, AddrStatus/TC_Status/ProvStatus,
+  OperationResult, SubscriptionResult sin DownloadInfo, ServiceStatus, `vers` negativos, tokens de
+  validez corta, latencias, tormentas de reintentos, challenges abandonados, resincronizaciones SQN y Apple status ≠ 6000.
+- **Decodificador libre**: pega una URL, XML/JSON TS.43, un `eap-relay-packet` o un trozo de log.
+- **Referencia** consultable de AppIDs, operaciones ODSA, parámetros, valores de estado, EAP y Apple ES.
+- **Enmascarado de PII** (IMEI, IMSI, ICCID, EID, MSISDN, tokens) activable, también en exportaciones.
+- **Exportación** a informe JSON + CSV de eventos.
+- **Datos demo** realistas para explorar la herramienta sin logs reales.
+
+## Formatos de log soportados
+
+El parser es heurístico y tolerante; detecta automáticamente:
+
+- Logs de aplicación en texto con timestamp ISO / syslog / CLF, con petición y respuesta en líneas
+  separadas (se correlacionan por `rid=`/`request_id=`/`trace_id=` o por proximidad/IP) y cuerpos
+  XML/JSON multilínea.
+- Access logs **nginx / Apache** (combined).
+- **JSON Lines** (ELK, Loki, Splunk…): campos tipo `@timestamp`, `method`, `url`, `status`,
+  `latency_ms`, `request_body`, `response_body`, también anidados (`http.status_code`, `url.original`…).
+- Volcados HTTP crudos (`GET /?… HTTP/1.1` + `HTTP/1.1 200 OK` + cabeceras + cuerpo).
+- Cuerpos TS.43 en **XML** (`wap-provisioningdoc` / `characteristic`) y **JSON**, paquetes
+  `eap-relay-packet` y mensajes **Apple ES** (`action-name`, `message-id`, `status`).
+
+## Apple Entitlement Server
+
+La especificación de Apple se distribuye a operadores bajo NDA. ES Lens reconoce su estructura
+(JSON con `action-name`, `eap-aka`, `status` 6000 = éxito) y marca como error cualquier `status`
+6xxx distinto de 6000. Para descripciones detalladas, añade los códigos de tu versión en
+`APPLE.status` dentro de [app/js/spec.js](app/js/spec.js).
+
+## Estructura
+
+```
+server.py           Servidor HTTP(S) con sesiones, CSP y rate-limit (stdlib)
+auth_store.py       Almacén de usuarios PBKDF2
+manage_users.py     CLI de gestión de usuarios
+public/             Pantalla de login (única parte accesible sin sesión)
+app/                SPA protegida
+  js/spec.js        Base de conocimiento TS.43 / RCS / EAP / Apple
+  js/parser.js      Parser multi-formato + decodificador EAP
+  js/analyzer.js    Motor de diagnóstico, flujos y estadísticas
+  js/worker.js      Análisis en segundo plano (Web Worker)
+  js/ui.js          Interfaz
+tests/              Tests del servidor: python3 -m unittest discover -s tests -t .
+```
+
+## Seguridad
+
+- Toda la app (`/app/*`) exige sesión; sin ella redirige a `/login` (y `/api/*` responde 401).
+- Cookie de sesión aleatoria (256 bits), `HttpOnly`, `SameSite=Strict`, `Secure` con TLS;
+  caducidad absoluta 8 h e inactividad 1 h. El logout invalida la sesión en el servidor.
+- Rate-limit: 5 intentos fallidos por IP y por usuario en 15 min; tiempo de respuesta constante
+  para usuarios inexistentes.
+- Verificación de `Origin` en peticiones POST y protección contra path traversal.
+- Cabeceras: CSP estricta (`script-src 'self'`), `X-Frame-Options: DENY`, `nosniff`,
+  `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
+- Todo contenido procedente de logs se escapa antes de renderizarse.

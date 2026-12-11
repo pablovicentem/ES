@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ES Lens · Entitlement Server Log Intelligence</title>
+  <link rel="icon" href="/public/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <aside class="side">
+    <div class="brand">
+      <img src="/public/favicon.svg" alt="" width="34" height="34">
+      <div><b>ES<span>Lens</span></b><small>TS.43 · RCS · Apple</small></div>
+    </div>
+    <nav id="nav">
+      <a data-view="dashboard" class="active"><i>◈</i>Dashboard</a>
+      <a data-view="flows"><i>⇄</i>Flujos <em id="nb-flows"></em></a>
+      <a data-view="events"><i>≣</i>Eventos <em id="nb-events"></em></a>
+      <a data-view="diagnostics"><i>⚑</i>Diagnóstico <em id="nb-diag" class="hot"></em></a>
+      <a data-view="decoder"><i>⌬</i>Decodificador</a>
+      <a data-view="reference"><i>§</i>Referencia</a>
+    </nav>
+    <div class="side-foot">
+      <label class="switch"><input type="checkbox" id="mask" checked><span></span>Enmascarar PII</label>
+      <div class="me"><span class="avatar" id="avatar">?</span><span id="me">…</span><button id="logout" title="Cerrar sesión">⏻</button></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="top">
+      <h1 id="title">Dashboard</h1>
+      <div class="search"><input id="q" placeholder="Buscar IMEI, IMSI, EID, rid, AppID, operación…  ( / )" autocomplete="off"></div>
+      <div class="actions">
+        <span class="chip" id="dataset" hidden></span>
+        <button class="btn ghost" id="btn-demo">✦ Demo</button>
+        <button class="btn ghost" id="btn-export" disabled>⇩ Exportar</button>
+        <label class="btn primary">⇪ Cargar logs<input type="file" id="file" multiple hidden></label>
+      </div>
+    </header>
+
+    <section id="empty" class="empty">
+      <div class="drop" id="drop">
+        <div class="orb"></div>
+        <h2>Arrastra aquí tus logs del Entitlement Server</h2>
+        <p>Texto plano, access logs nginx/Apache, JSON Lines, volcados HTTP… con cuerpos XML/JSON TS.43, paquetes <code>eap-relay-packet</code> y mensajes Apple ES.</p>
+        <div class="drop-actions">
+          <label class="btn primary big">Seleccionar ficheros<input type="file" id="file2" multiple hidden></label>
+          <button class="btn ghost big" id="btn-demo2">✦ Probar con datos demo</button>
+        </div>
+        <ul class="feat">
+          <li><b>EAP-AKA / AKA'</b> decodificado byte a byte</li>
+          <li><b>Flujos por dispositivo</b> con diagrama de secuencia</li>
+          <li><b>Causa raíz</b> y acción recomendada</li>
+          <li><b>100% local</b>: nada sale de tu navegador</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="view" class="view" hidden></section>
+  </main>
+
+  <aside class="drawer" id="drawer" aria-hidden="true">
+    <div class="drawer-head"><div id="drawer-title"></div><button class="x" id="drawer-close">✕</button></div>
+    <div class="tabs" id="drawer-tabs"></div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+  <div class="loader" id="loader" hidden><div class="ring"></div><p id="loader-msg">Analizando…</p></div>
+  <div class="tooltip" id="tip" hidden></div>
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="js/spec.js"></script>
+  <script src="js/parser.js"></script>
+  <script src="js/analyzer.js"></script>
+  <script src="js/demo.js"></script>
+  <script src="js/charts.js"></script>
+  <script src="js/ui.js"></script>
+</body>
+</html>

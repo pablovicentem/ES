@@ -1,0 +1,6 @@
+data/users.json
+data/.users-*
+__pycache__/
+*.pyc
+.DS_Store
+*.pem
