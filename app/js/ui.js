@@ -44,15 +44,27 @@
   const topFinding = (ev) => ev.findings.slice().sort((a, b) => A.SEV_RANK[b.sev] - A.SEV_RANK[a.sev])[0];
   const famOf = (ev) => ev.apps.length ? S.app(ev.apps[0]).family : 'other';
 
-  function toast(msg) {
+  function toast(msg, isError) {
     const t = $('#toast'); t.textContent = msg; t.hidden = false;
-    clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), 2600);
+    t.classList.toggle('error', !!isError);
+    t.title = isError ? 'Clic para cerrar' : '';
+    clearTimeout(toast.h);
+    if (!isError) toast.h = setTimeout(() => (t.hidden = true), 3000);
   }
 
   // ---------- data loading ----------
   async function loadFiles(fileList) {
-    const files = await Promise.all([...fileList].map((f) => f.text().then((text) => ({ name: f.name, text }))));
-    if (files.length) analyze(files);
+    const list = [...fileList];
+    if (!list.length) return;
+    $('#loader').hidden = false;
+    $('#loader-msg').textContent = `Leyendo ${list.length} fichero(s)…`;
+    try {
+      const files = await Promise.all(list.map((f) => f.text().then((text) => ({ name: f.name, text }))));
+      analyze(files);
+    } catch (err) {
+      $('#loader').hidden = true;
+      toast('No se pudo leer el fichero: ' + (err && err.message || err), true);
+    }
   }
 
   function analyze(files) {
@@ -63,7 +75,7 @@
     if (!worker) {
       setTimeout(() => {
         const events = []; const meta = [];
-        for (const f of files) { const r = P.parse(f.text, f.name); events.push(...r.events); meta.push({ name: f.name, size: f.text.length, format: r.format, lines: r.lines, events: r.events.length, ms: r.ms }); }
+        for (const f of files) { const r = P.parse(f.text, f.name); for (const ev of r.events) events.push(ev); meta.push({ name: f.name, size: f.text.length, format: r.format, lines: r.lines, events: r.events.length, ms: r.ms }); }
         setData(Object.assign({ meta }, A.analyze(events)));
         loader.hidden = true;
       }, 30);
@@ -73,19 +85,23 @@
       const d = e.data;
       if (d.progress) { $('#loader-msg').textContent = d.progress; return; }
       worker.terminate(); loader.hidden = true;
-      if (d.error) { toast('Error analizando: ' + d.error.split('\n')[0]); console.error(d.error); return; }
+      if (d.error) { toast('Error analizando: ' + d.error.split('\n')[0], true); console.error(d.error); return; }
       setData(d);
     };
-    worker.onerror = (e) => { loader.hidden = true; toast('Error en el worker: ' + e.message); };
+    worker.onerror = (e) => { loader.hidden = true; toast('Error en el worker: ' + e.message, true); };
     worker.postMessage({ files });
   }
 
   function setData(d) {
+    if (!d.events.length) {
+      const names = d.meta.map((m) => `${m.name} (${m.lines} líneas)`).join(', ');
+      toast(`No se han reconocido peticiones/respuestas de Entitlement Server en ${names}. Prueba con el Decodificador pegando unas líneas, o envía un fragmento anonimizado para adaptar el parser.`, true);
+      return;
+    }
     st.data = d;
     st.byId = new Map(d.events.map((e) => [e.id, e]));
     st.selFlow = null; st.evLimit = 300;
     if (['decoder', 'reference'].includes(st.view)) st.view = 'dashboard';
-    if (!d.events.length) { toast('No se han reconocido eventos de Entitlement Server en los ficheros'); }
     $('#empty').hidden = true; $('#view').hidden = false;
     $('#btn-export').disabled = false;
     const ds = $('#dataset'); ds.hidden = false;
@@ -581,6 +597,7 @@
       if (e.key === '/' && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { e.preventDefault(); $('#q').focus(); }
     });
     $('#scrim').addEventListener('click', closeDrawer);
+    $('#toast').addEventListener('click', () => ($('#toast').hidden = true));
     $('#drawer-close').addEventListener('click', closeDrawer);
     $('#drawer-tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b) { drawerTab = b.dataset.tab; showDrawer(); } });
 

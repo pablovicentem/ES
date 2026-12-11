@@ -315,7 +315,8 @@
     for (const fl of flows) for (const f of fl.findings) if (SEV_RANK[f.sev] >= 2) (findings[f.code] = findings[f.code] || { code: f.code, title: f.title.replace(/\(\d+×.*\)/, ''), sev: f.sev, count: 0, events: [] }).count++, findings[f.code].events.push(f.eventId);
 
     const tss = events.map((e) => e.ts).filter(Boolean);
-    const t0 = tss.length ? Math.min(...tss) : null, t1 = tss.length ? Math.max(...tss) : null;
+    let t0 = null, t1 = null;
+    for (const t of tss) { if (t0 === null || t < t0) t0 = t; if (t1 === null || t > t1) t1 = t; }
     const buckets = [];
     if (t0 != null) {
       const span = Math.max(t1 - t0, 60000);
