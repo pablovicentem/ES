@@ -4,8 +4,8 @@ Each source is a server + a list of absolute paths/globs. Remote files are mirro
 into a local cache (only new bytes are transferred, with compression) and served to the browser
 with HTTP Range so the in-browser engine can analyse just the appended part.
 
-Authentication: keys/agent/~/.ssh/config, or a password that is used once to open an OpenSSH
-ControlMaster connection and is never stored.
+Authentication: keys/agent/~/.ssh/config, or separate passwords used once to open OpenSSH
+ControlMaster connections.
 """
 import fnmatch
 import hashlib
@@ -51,6 +51,7 @@ def validate_source(data: dict) -> dict:
     auth = data.get("auth", "key")
     identity = str(data.get("identity", "") or "").strip()
     jump = str(data.get("jump", "") or "").strip()
+    jump_auth = data.get("jump_auth", "key")
     try:
         port = int(data.get("port") or 22)
     except (TypeError, ValueError):
@@ -67,6 +68,10 @@ def validate_source(data: dict) -> dict:
         raise SourceError("Autenticación inválida")
     if jump and not JUMP_RE.match(jump):
         raise SourceError("Jump host inválido (usuario@host:puerto)")
+    if jump_auth not in ("key", "password") or (jump_auth == "password" and not jump):
+        raise SourceError("Autenticación del bastión inválida")
+    if jump and ":" in jump and not 1 <= int(jump.rsplit(":", 1)[1]) <= 65535:
+        raise SourceError("Puerto del bastión inválido")
     if identity and (identity.startswith("-") or "\x00" in identity):
         raise SourceError("Ruta de clave inválida")
     if not paths or len(paths) > 50:
@@ -76,12 +81,13 @@ def validate_source(data: dict) -> dict:
         if not DIR_RE.match(d or "") or not PAT_RE.match(pat or ""):
             raise SourceError(f"Ruta no válida: {p} (debe ser absoluta; en el nombre sólo letras, números, . _ - y comodines * ? [ ])")
     return {"name": name or host, "host": host, "port": port, "user": user, "auth": auth,
-            "identity": identity, "jump": jump, "paths": paths}
+            "identity": identity, "jump": jump, "jump_auth": jump_auth, "paths": paths}
 
 
 class SourceManager:
     def __init__(self):
         self._lock = threading.Lock()
+        self._connection_lock = threading.RLock()
         self._jobs = {}
         self._listing = {}
         CONTROL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -140,6 +146,19 @@ class SourceManager:
         key = f"{src['id']}|{src['user']}@{src['host']}:{src['port']}|{src.get('jump', '')}"
         return str(CONTROL_DIR / hashlib.sha1(key.encode()).hexdigest()[:16])
 
+    def _jump_args(self, src: dict, master: str) -> tuple:
+        jump = src["jump"]
+        target, separator, port = jump.rpartition(":")
+        if not separator:
+            target = jump
+        jump_path = CONTROL_DIR / ("j" + Path(self._control_path(src)).name[:12])
+        args = ["ssh", "-o", f"ControlPath={jump_path}",
+                "-o", f"ControlMaster={master}", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"]
+        if separator:
+            args += ["-p", port]
+        return args, target
+
     def _args(self, src: dict, master: str) -> list:
         args = ["ssh", "-p", str(src["port"]),
                 "-o", f"ControlPath={self._control_path(src)}", "-o", f"ControlMaster={master}",
@@ -148,7 +167,12 @@ class SourceManager:
         if src.get("identity"):
             args += ["-i", os.path.expanduser(src["identity"]), "-o", "IdentitiesOnly=yes"]
         if src.get("jump"):
-            args += ["-J", src["jump"]]
+            if src.get("jump_auth", "key") == "password":
+                jump_args, jump_target = self._jump_args(src, "no")
+                proxy = shlex.join(jump_args + ["-o", "BatchMode=yes", "-W", "%h:%p", jump_target])
+                args += ["-o", f"ProxyCommand={proxy}"]
+            else:
+                args += ["-J", src["jump"]]
         return args
 
     def connected(self, src: dict) -> bool:
@@ -156,14 +180,10 @@ class SourceManager:
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         return r.returncode == 0
 
-    def connect(self, src: dict, password: str = None) -> None:
-        if self.connected(src):
-            return
-        if src["auth"] == "password" and not password:
-            raise SourceError("Esta fuente necesita contraseña")
+    def _open_master(self, args: list, target: str, password: str, label: str) -> None:
         env = dict(os.environ)
         pwfile = None
-        args = self._args(src, "yes") + ["-f", "-N", "-o", "ControlPersist=8h"]
+        args = args + ["-f", "-N", "-o", "ControlPersist=8h"]
         try:
             if password:
                 askpass = CONTROL_DIR / "askpass.sh"
@@ -181,26 +201,55 @@ class SourceManager:
             # stderr goes to a file: a pipe would stay open in the backgrounded master and block us
             with tempfile.TemporaryFile() as err:
                 try:
-                    r = subprocess.run(args + [f"{src['user']}@{src['host']}"], stdin=subprocess.DEVNULL,
+                    r = subprocess.run(args + [target], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=err, env=env, timeout=45)
                 except subprocess.TimeoutExpired:
-                    raise SourceError("Tiempo de conexión agotado")
+                    raise SourceError(f"Tiempo de conexión agotado ({label})")
                 err.seek(0)
                 msg = err.read().decode(errors="replace").strip()
             if r.returncode != 0:
-                raise SourceError(f"No se pudo conectar: {msg or 'código ' + str(r.returncode)}")
+                raise SourceError(f"No se pudo conectar ({label}): {msg or 'código ' + str(r.returncode)}")
         finally:
             if pwfile and os.path.exists(pwfile):
                 os.remove(pwfile)
 
+    def connect(self, src: dict, password: str = None, jump_password: str = None) -> None:
+        with self._connection_lock:
+            if self.connected(src):
+                return
+            if src["auth"] == "password" and not password:
+                raise SourceError("Esta fuente necesita la contraseña del servidor final")
+            jump_with_password = bool(src.get("jump") and src.get("jump_auth", "key") == "password")
+            if jump_with_password and not jump_password:
+                raise SourceError("Esta fuente necesita la contraseña del bastión")
+            if jump_with_password:
+                jump_args, jump_target = self._jump_args(src, "yes")
+                self._open_master(jump_args, jump_target, jump_password, "bastión")
+            try:
+                self._open_master(self._args(src, "yes"), f"{src['user']}@{src['host']}", password, "servidor final")
+            except (SourceError, subprocess.SubprocessError, OSError):
+                if jump_with_password:
+                    self._disconnect_jump(src)
+                raise
+
+    def _disconnect_jump(self, src: dict) -> None:
+        args, target = self._jump_args(src, "no")
+        subprocess.run(args + ["-O", "exit", target], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
     def disconnect(self, src: dict) -> None:
-        subprocess.run(self._args(src, "no") + ["-O", "exit", f"{src['user']}@{src['host']}"],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        with self._connection_lock:
+            try:
+                subprocess.run(self._args(src, "no") + ["-O", "exit", f"{src['user']}@{src['host']}"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            finally:
+                if src.get("jump") and src.get("jump_auth", "key") == "password":
+                    self._disconnect_jump(src)
 
     def _ensure(self, src: dict) -> None:
         if self.connected(src):
             return
-        if src["auth"] == "password":
+        if src["auth"] == "password" or (src.get("jump") and src.get("jump_auth", "key") == "password"):
             raise SourceError("Sesión SSH cerrada: vuelve a conectar con tu contraseña")
         self.connect(src)
 

@@ -268,7 +268,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.sources.delete(src["id"])
                 return self._json(200, {"ok": True})
             if path == "/api/sources/connect":
-                self.sources.connect(src, str(data.get("password") or "") or None)
+                self.sources.connect(src, str(data.get("password") or "") or None,
+                                     str(data.get("jump_password") or "") or None)
                 self.log_message("ssh connect source=%s host=%s", src["id"], src["host"])
                 return self._json(200, {"ok": True})
             if path == "/api/sources/disconnect":

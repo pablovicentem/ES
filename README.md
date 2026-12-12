@@ -12,8 +12,11 @@ Acceso protegido por usuario y contraseña.
 En **⌁ Servidores SSH** das de alta cada servidor del Entitlement Server: host, puerto, usuario,
 jump host opcional y rutas de logs con comodines (`/var/log/es/es.log*`).
 
-- **Autenticación**: tus claves / agente SSH / `~/.ssh/config`, o **contraseña**. La contraseña se usa
-  una sola vez para abrir una conexión SSH persistente (OpenSSH ControlMaster, 8 h) y **nunca se guarda**.
+- **Autenticación**: configura por separado clave / agente SSH / `~/.ssh/config` o contraseña para el
+  servidor final y para el bastión. Si ambos usan contraseña, se pedirán las dos al conectar.
+  Se usan para abrir conexiones OpenSSH persistentes (ControlMaster, hasta 8 h) y no se guardan en la
+  configuración; durante la conexión se utilizan ficheros temporales privados que se eliminan al terminar.
+  Las claves y la configuración SSH son las de la máquina que ejecuta `server.py`.
 - **⇆ Comparar con el servidor**: lista los ficheros remotos y te dice si tu copia está *Al día*,
   *Hay datos nuevos (+X MB)*, es *Nuevo* o *Nuevo (rotación)*.
 - **⇩ Descargar y analizar**: sólo se transfieren los **bytes nuevos** (`tail -c +offset`, comprimido
@@ -28,6 +31,13 @@ jump host opcional y rutas de logs con comodines (`/var/log/es/es.log*`).
 Requisitos: cliente OpenSSH en la máquina donde corre `server.py` (macOS/Linux; en Windows usar WSL).
 Las rutas remotas se validan y se citan para evitar inyección de comandos; sólo se pueden leer
 ficheros que coincidan con las rutas configuradas.
+
+Para acceder mediante un bastión, indica en **Host**, **Puerto** y **Usuario del servidor final**
+los datos de la máquina que contiene los logs; en **Jump host / bastión**, escribe
+`usuario_salto@bastion:puerto` y elige su método de autenticación. El bastión debe permitir
+el reenvío TCP al servidor final. Para contraseñas diferentes, selecciona **Contraseña** en ambos
+desplegables y completa cada campo al conectar. Los desafíos interactivos adicionales (como MFA)
+no están soportados.
 
 ## Incidencias, contadores y búsqueda por teléfono
 

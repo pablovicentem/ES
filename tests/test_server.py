@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -38,6 +39,97 @@ class AuthStoreTest(unittest.TestCase):
         with patch("manage_users.getpass.getpass", side_effect=["0042", "0043"]):
             with self.assertRaises(SystemExit):
                 ask_password()
+
+
+class SSHPasswordsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.control_dir = Path(self.tmp.name) / "control"
+        control_patch = patch.object(ssh_sources, "CONTROL_DIR", self.control_dir)
+        control_patch.start()
+        self.addCleanup(control_patch.stop)
+        self.manager = ssh_sources.SourceManager()
+        self.src = dict(ssh_sources.validate_source({
+            "host": "target.example", "user": "targetuser", "auth": "password",
+            "jump": "jumpuser@jump.example:2222", "jump_auth": "password",
+            "paths": ["/var/log/es.log"],
+        }), id="a1b2c3d4e5f6")
+
+    def test_passwords_reach_only_their_own_master_and_are_deleted(self):
+        calls = []
+
+        def run(args, **kwargs):
+            env = kwargs["env"]
+            pwfile = Path(env["ESLENS_PWFILE"])
+            self.assertEqual(pwfile.stat().st_mode & 0o777, 0o600)
+            calls.append((args, pwfile, pwfile.read_text()))
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(self.manager, "connected", return_value=False), \
+             patch("ssh_sources.subprocess.run", side_effect=run):
+            self.manager.connect(self.src, "final-secret", "jump-secret")
+
+        self.assertEqual([call[2] for call in calls], ["jump-secret", "final-secret"])
+        self.assertEqual(calls[0][0][-1], "jumpuser@jump.example")
+        self.assertEqual(calls[1][0][-1], "targetuser@target.example")
+        self.assertIn("2222", calls[0][0])
+        proxy = next(a for a in calls[1][0] if a.startswith("ProxyCommand="))
+        jump_args, _ = self.manager._jump_args(self.src, "no")
+        jump_path = next(a.removeprefix("ControlPath=") for a in jump_args if a.startswith("ControlPath="))
+        self.assertIn(jump_path, proxy)
+        self.assertTrue(all(not call[1].exists() for call in calls))
+        self.assertNotIn("jump-secret", str(calls[0][0]))
+        self.assertNotIn("final-secret", str(calls[1][0]))
+
+    def test_target_failure_closes_jump_and_removes_password_files(self):
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(args)
+            if "env" in kwargs:
+                return subprocess.CompletedProcess(args, 0 if len(calls) == 1 else 255)
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(self.manager, "connected", return_value=False), \
+             patch("ssh_sources.subprocess.run", side_effect=run):
+            with self.assertRaisesRegex(ssh_sources.SourceError, "servidor final"):
+                self.manager.connect(self.src, "wrong", "jump-secret")
+        self.assertIn("exit", calls[-1])
+        self.assertEqual(calls[-1][-1], "jumpuser@jump.example")
+        self.assertEqual(list(self.control_dir.glob(".pw-*")), [])
+
+    def test_missing_passwords_and_expired_session_are_reported(self):
+        with patch.object(self.manager, "connected", return_value=False):
+            with self.assertRaisesRegex(ssh_sources.SourceError, "servidor final"):
+                self.manager.connect(self.src, None, "jump-secret")
+            with self.assertRaisesRegex(ssh_sources.SourceError, "bastión"):
+                self.manager.connect(self.src, "final-secret")
+            with self.assertRaisesRegex(ssh_sources.SourceError, "vuelve a conectar"):
+                self.manager._ensure(self.src)
+
+    def test_password_bastion_with_key_target_and_disconnect(self):
+        src = dict(self.src, auth="key")
+        with patch.object(self.manager, "connected", return_value=False), \
+             patch.object(self.manager, "_open_master") as open_master:
+            self.manager.connect(src, jump_password="jump-secret")
+        self.assertEqual(open_master.call_args_list[0].args[2], "jump-secret")
+        self.assertIsNone(open_master.call_args_list[1].args[2])
+        with patch("ssh_sources.subprocess.run") as run:
+            self.manager.disconnect(src)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[1].args[0][-1], "jumpuser@jump.example")
+
+    def test_existing_key_based_jump_keeps_proxyjump(self):
+        src = dict(self.src, jump_auth="key")
+        args = self.manager._args(src, "yes")
+        self.assertEqual(args[args.index("-J") + 1], src["jump"])
+
+    def test_invalid_jump_auth_and_port_rejected(self):
+        for changes in ({"jump": "", "jump_auth": "password"},
+                        {"jump_auth": "other"}, {"jump": "host:0"}, {"jump": "host:65536"}):
+            with self.subTest(changes=changes), self.assertRaises(ssh_sources.SourceError):
+                ssh_sources.validate_source(dict(self.src, **changes))
 
 
 class ServerTest(unittest.TestCase):
@@ -138,6 +230,24 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(resp.status, 401)
         resp, _ = self.req("POST", "/api/sources/save", {"host": "h", "user": "u", "paths": ["/var/log/es.log"]})
         self.assertEqual(resp.status, 401)
+
+    def test_connect_api_passes_separate_passwords_without_saving_them(self):
+        cookie = self.login()[1].split(";")[0]
+        source = {"host": "target", "user": "targetuser", "auth": "password",
+                  "jump": "jumpuser@bastion", "jump_auth": "password", "paths": ["/var/log/es.log"]}
+        resp, body = self.req("POST", "/api/sources/save", source, {"Cookie": cookie})
+        self.assertEqual(resp.status, 200)
+        sid = json.loads(body)["source"]["id"]
+        with patch.object(server.Handler.sources, "connect") as connect:
+            resp, _ = self.req("POST", "/api/sources/connect",
+                               {"id": sid, "password": "final-secret", "jump_password": "jump-secret"},
+                               {"Cookie": cookie})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(connect.call_args.args[1:], ("final-secret", "jump-secret"))
+        stored = server.Handler.sources.get(sid)
+        self.assertEqual(stored["jump_auth"], "password")
+        self.assertNotIn("password", stored)
+        self.assertNotIn("jump_password", stored)
 
     def test_source_validation_rejects_shell_injection(self):
         cookie = self.login()[1].split(";")[0]

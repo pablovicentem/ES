@@ -590,12 +590,13 @@
       <label>Nombre<input name="name" value="${esc(x.name || '')}" placeholder="ES producción nodo 1"></label>
       <div class="two"><label>Host<input name="host" value="${esc(x.host || '')}" placeholder="es-node1.operador.local" required></label>
         <label>Puerto<input name="port" type="number" value="${esc(x.port || 22)}"></label></div>
-      <div class="two"><label>Usuario<input name="user" value="${esc(x.user || '')}" required></label>
-        <label>Autenticación<select name="auth"><option value="key" ${x.auth !== 'password' ? 'selected' : ''}>Clave / agente SSH</option><option value="password" ${x.auth === 'password' ? 'selected' : ''}>Contraseña</option></select></label></div>
-      <label>Clave privada (opcional)<input name="identity" value="${esc(x.identity || '')}" placeholder="~/.ssh/id_ed25519 (vacío = agente / ~/.ssh/config)"></label>
+      <div class="two"><label>Usuario del servidor final<input name="user" value="${esc(x.user || '')}" required></label>
+        <label>Autenticación del servidor final<select name="auth"><option value="key" ${x.auth !== 'password' ? 'selected' : ''}>Clave / agente SSH</option><option value="password" ${x.auth === 'password' ? 'selected' : ''}>Contraseña</option></select></label></div>
+      <label>Clave privada del servidor final (opcional)<input name="identity" value="${esc(x.identity || '')}" placeholder="~/.ssh/id_ed25519 (vacío = agente / ~/.ssh/config)"></label>
       <label>Jump host / bastión (opcional)<input name="jump" value="${esc(x.jump || '')}" placeholder="usuario@bastion:22"></label>
+      <label>Autenticación del bastión (si se usa)<select name="jump_auth"><option value="key" ${x.jump_auth !== 'password' ? 'selected' : ''}>Clave / agente SSH</option><option value="password" ${x.jump_auth === 'password' ? 'selected' : ''}>Contraseña</option></select></label>
       <label>Rutas de logs (una por línea, admite * ? [ ])<textarea name="paths" placeholder="/var/log/entitlement/es.log*&#10;/opt/es/logs/access-*.log">${esc((x.paths || []).join('\n'))}</textarea></label>
-      <div class="hint">La contraseña nunca se guarda: se pide al conectar y la conexión SSH se mantiene abierta hasta 8 h.</div>
+      <div class="hint">Las contraseñas se solicitan al conectar y no se guardan en la configuración. Las conexiones SSH pueden permanecer abiertas hasta 8 h.</div>
       <div class="row"><button class="btn primary" type="submit">Guardar</button></div></form>`;
     openDrawer();
   }
@@ -604,11 +605,12 @@
     $('#drawer-title').innerHTML = `<b>Conectar a ${esc(x.name)}</b><div class="mono dim" style="font-size:12px;margin-top:4px">${esc(x.user)}@${esc(x.host)}:${x.port}</div>`;
     $('#drawer-tabs').hidden = true;
     $('#drawer-body').innerHTML = `<form class="form" id="connect-form"><input type="hidden" name="id" value="${esc(x.id)}">
-      <label>Contraseña SSH<input name="password" type="password" autocomplete="off" required autofocus></label>
-      <div class="hint">Se usa una sola vez para abrir la sesión SSH y no se almacena.</div>
+      ${x.jump && x.jump_auth === 'password' ? `<label>Contraseña del bastión (${esc(x.jump)})<input name="jump_password" type="password" autocomplete="off" required></label>` : ''}
+      ${x.auth === 'password' ? `<label>Contraseña del servidor final (${esc(x.user)}@${esc(x.host)})<input name="password" type="password" autocomplete="off" required></label>` : ''}
+      <div class="hint">Se usan para abrir las sesiones SSH y no se guardan en la configuración.</div>
       <div class="row"><button class="btn primary" type="submit">Conectar</button></div></form>`;
     openDrawer();
-    setTimeout(() => { const i = $('#connect-form input[name=password]'); if (i) i.focus(); }, 50);
+    setTimeout(() => { const i = $('#connect-form input[type=password]'); if (i) i.focus(); }, 50);
   }
 
   async function pollJob(id, label) {
@@ -1020,7 +1022,7 @@
         if (confirm('¿Eliminar este servidor? (los ficheros ya analizados se mantienen hasta que los quites)')) { await api('/api/sources/delete', { id }); delete st.srcStatus[id]; render(); }
       } else if (a === 'connect') {
         const x = await getSrc();
-        if (x.auth === 'password') connectForm(x);
+        if (x.auth === 'password' || (x.jump && x.jump_auth === 'password')) connectForm(x);
         else { toast('Conectando…'); await api('/api/sources/connect', { id }); delete st.srcStatus[id]; render(); }
       } else if (a === 'disconnect') { await api('/api/sources/disconnect', { id }); delete st.srcStatus[id]; render(); }
       else if (a === 'status') { delete st.srcStatus[id]; render(); }
@@ -1056,7 +1058,7 @@
           toast('Servidor guardado. Pulsa Conectar.');
         } else if (fid === 'connect-form') {
           f.querySelector('button').disabled = true;
-          await api('/api/sources/connect', { id: data.id, password: data.password });
+          await api('/api/sources/connect', { id: data.id, password: data.password, jump_password: data.jump_password });
           f.reset();
           closeDrawer(); delete st.srcStatus[data.id]; render();
           toast('Conectado');
