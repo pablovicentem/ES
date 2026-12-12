@@ -1,4 +1,4 @@
-/* ES Lens — streaming ingestion of a log (local File, or remote cache served with HTTP Range).
+/* ES Lens — streaming ingestion of a log (local File or remote file served with HTTP Range).
  * Never materialises the whole file: reads chunks, splits lines on byte boundaries and keeps byte
  * offsets so the original record can be re-read on demand. Supports resuming a growing file
  * (live tailing) and grep-like counters evaluated on every line. */
@@ -19,20 +19,33 @@
     }
     async _fetch() {
       const r = await fetch(this.url, { credentials: 'same-origin', headers: { Range: `bytes=${this.start}-${this.end - 1}` } });
-      if (r.status !== 206 && !(r.status === 200 && this.start === 0)) throw new Error(`HTTP ${r.status} leyendo ${this.name}`);
+      if (r.status !== 206 && !(r.status === 200 && this.start === 0)) {
+        const detail = (r.headers.get('Content-Type') || '').includes('application/json') ? (await r.json()).error : `HTTP ${r.status}`;
+        throw new Error(`${detail || `HTTP ${r.status}`} leyendo ${this.name}`);
+      }
+      if (Number(r.headers.get('Content-Length')) !== this.size) throw new Error(`Tamaño inesperado leyendo ${this.name}`);
       return r;
     }
-    async arrayBuffer() { return this.size ? (await this._fetch()).arrayBuffer() : new ArrayBuffer(0); }
-    async text() { return this.size ? (await this._fetch()).text() : ''; }
+    async arrayBuffer() {
+      if (!this.size) return new ArrayBuffer(0);
+      const data = await (await this._fetch()).arrayBuffer();
+      if (data.byteLength !== this.size) throw new Error(`Lectura incompleta de ${this.name}`);
+      return data;
+    }
+    async text() { return new TextDecoder().decode(await this.arrayBuffer()); }
     stream() {
       if (!this.size) return new ReadableStream({ start(c) { c.close(); } });
       const pending = this._fetch();
-      let reader = null;
+      let reader = null, received = 0;
+      const expected = this.size, name = this.name;
       return new ReadableStream({
         async pull(ctl) {
           if (!reader) reader = (await pending).body.getReader();
           const { done, value } = await reader.read();
-          if (done) ctl.close(); else ctl.enqueue(value);
+          if (done) {
+            if (received !== expected) throw new Error(`Lectura incompleta de ${name}`);
+            ctl.close();
+          } else { received += value.byteLength; ctl.enqueue(value); }
         },
         cancel() { if (reader) reader.cancel(); }
       });

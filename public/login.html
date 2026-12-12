@@ -22,11 +22,11 @@
         <span>ES<b>Lens</b></span>
       </div>
       <h1>Entitlement Server<br><span class="grad">Log Intelligence</span></h1>
-      <p>Analiza flujos <b>eSIM (ODSA)</b>, <b>VoWiFi / VoLTE / SMSoIP</b> y <b>RCS</b> según
+      <p>Analiza flujos <b>eSIM (ODSA)</b> y <b>RCS</b> según
         <b>GSMA TS.43</b> y el servidor de entitlement de <b>Apple</b>. Decodifica EAP-AKA, reconstruye
         sesiones por dispositivo y detecta la causa raíz de cada fallo.</p>
       <ul class="chips">
-        <li>EAP-AKA / AKA'</li><li>ODSA ap2006 · ap2009</li><li>RCS ap2002</li><li>Apple ES</li><li>100% local</li>
+        <li>EAP-AKA / AKA'</li><li>ODSA ap2006 · ap2009</li><li>RCS ap2002</li><li>Apple ES</li><li>Análisis en navegador</li>
       </ul>
     </section>
 
@@ -41,7 +41,7 @@
       </label>
       <button type="submit" id="submit"><span>Entrar</span></button>
       <p class="err" id="err" role="alert"></p>
-      <p class="foot">🔒 Los logs se procesan en tu navegador y nunca se envían al servidor.</p>
+      <p class="foot">🔒 Los logs locales se analizan en tu navegador. Los logs SSH pasan por el servidor de ES Lens.</p>
     </form>
   </main>
   <script src="/public/login.js"></script>

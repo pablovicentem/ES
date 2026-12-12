@@ -163,7 +163,7 @@
     if (ev.apple && ev.apple.action) return `Apple · ${ev.apple.action}`;
     if (ev.operation) return ev.operation + (ev.operationType ? ` (${S.OPERATION_TYPE[ev.operationType] || ev.operationType})` : '');
     if (ev.apps.length) return `Config ${ev.apps.join(' + ')}${ev.query.vers !== undefined ? ' · vers=' + ev.query.vers : ''}`;
-    return `${ev.method || '?'} ${ev.path || ''}`;
+    return ev.method ? `${ev.method} ${ev.path || ''}` : 'Registro de aplicación';
   }
   function reqSub(ev) {
     const auth = ev.query.EAP_ID ? 'EAP_ID' : ev.query.token ? 'token' : ev.query.temporary_token ? 'temp-token' : '';
@@ -214,7 +214,9 @@
       ip: ev.clientIp, rid: ev.requestId != null ? String(ev.requestId) : null,
       imei: ev.imei, imsi: ev.imsi, tel: phoneOf(ev), plmn: ev.plmn, ven: ev.vendor, mdl: ev.model,
       adev: (ev.apple && ev.apple.deviceId) || null,
-      xid: [q.terminal_eid, q.companion_terminal_id, q.companion_terminal_eid].filter(Boolean).join(' ') || null,
+      xid: [q.terminal_eid, q.companion_terminal_id, q.companion_terminal_eid, q.target_terminal_id, q.old_terminal_id].filter(Boolean).join(' ') || null,
+      plat: platformOf(ev),
+      transfer: /transferPlan/i.test(ev.operation || '') || ev.operationType === '3' || !!(q.target_terminal_id || q.old_terminal_id),
       eqc: ev.eapReq ? (ev.eapReq.code || 0) : -1, eq: ev.eapReq ? (ev.eapReq.subtype || 0) : -1,
       erc: ev.eapResp ? (ev.eapResp.code || 0) : -1, er: ev.eapResp ? (ev.eapResp.subtype || 0) : -1,
       tok: !!(c && c.token), qt: !!q.token, qe: !!q.EAP_ID,
@@ -236,6 +238,12 @@
   const isEap = (e) => e.eqc !== -1 || e.erc !== -1;
   const hasF = (e, F, re) => { for (const i of e.f) if (re.test(F[i].code)) return true; return false; };
   const famCache = new Map();
+  function platformOf(ev) {
+    const text = [ev.vendor, ev.model, ev.ua, ev.query.terminal_sw_version].filter(Boolean).join(' ');
+    if (ev.apple || /\b(apple|iphone|ipad|ios|ipados|watchos|cfnetwork|darwin)\b/i.test(text)) return 'apple';
+    if (/\bandroid\b/i.test(text)) return 'android';
+    return null;
+  }
   function familyOf(apps) {
     let f = famCache.get(apps);
     if (f === undefined) { f = apps.length ? S.app(apps[0]).family : 'other'; famCache.set(apps, f); }
@@ -246,30 +254,47 @@
   function assignDevices(events) {
     const byIp = new Map(), byImsi = new Map(), byTel = new Map(), lastApps = new Map(), keys = new Map();
     const K = (p, v) => { const k = p + v; let c = keys.get(k); if (c === undefined) { keys.set(k, k); c = k; } return c; };
-    let lastKey = null, lastTs = null, lastEap = false;
+    const traces = new Map();
+    for (const ev of events) if (ev.rid && ev.imei && ev.ts) {
+      let trace = traces.get(ev.rid);
+      if (!trace) traces.set(ev.rid, (trace = { imei: ev.imei, times: [] }));
+      if (trace.imei !== ev.imei) trace.imei = null;
+      trace.times.push(ev.ts);
+    }
+    const traceDevice = (ev) => {
+      const trace = ev.rid && ev.ts && traces.get(ev.rid);
+      if (!trace || !trace.imei) return null;
+      let lo = 0, hi = trace.times.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (trace.times[mid] < ev.ts) lo = mid + 1; else hi = mid; }
+      const near = (lo < trace.times.length && Math.abs(trace.times[lo] - ev.ts) <= 120000) ||
+        (lo > 0 && Math.abs(trace.times[lo - 1] - ev.ts) <= 120000);
+      return near ? K('imei:', trace.imei) : null;
+    };
+    let lastKey = null, lastTs = null, lastEap = false, lastFi = null;
     for (const ev of events) {
       if (ev.inh) { ev.apps = NOAPPS; ev.inh = false; }
       const eap = isEap(ev);
       let key = ev.imei ? K('imei:', ev.imei) : null;
       if (!key && ev.adev) key = K('apple:', ev.adev);
+      if (!key) key = traceDevice(ev);
       if (!key && ev.imsi && byImsi.has(ev.imsi)) key = byImsi.get(ev.imsi);
       if (!key && ev.imsi) key = K('imsi:', ev.imsi);
       if (!key && ev.tel && byTel.has(ev.tel)) key = byTel.get(ev.tel);
       if (!key && ev.tel) key = K('tel:', ev.tel);
       if (!key && ev.ip && byIp.has(ev.ip)) {
         const p = byIp.get(ev.ip);
-        if (!ev.ts || !p.ts || ev.ts - p.ts < 120000) key = p.key;
+        if (ev.fi === p.fi && ev.ts && p.ts && ev.ts - p.ts < 120000) key = p.key;
       }
-      if (!key && eap && lastKey && lastEap && (!ev.ts || !lastTs || ev.ts - lastTs < 60000)) key = lastKey;
-      if (!key) key = ev.ip ? K('ip:', ev.ip) : 'unknown';
+      if (!key && eap && lastKey && lastEap && ev.fi === lastFi && ev.ts && lastTs && ev.ts - lastTs < 60000) key = lastKey;
+      if (!key) key = ev.ip ? K(`ip:${ev.fi}:`, ev.ip) : `unknown:${ev.fi}:${ev.id}`;
       ev.dev = key;
       // EAP POSTs carry no app parameter: inherit the services of the request that started the exchange
       if (!ev.apps.length && eap && lastApps.has(key)) { ev.apps = lastApps.get(key); ev.inh = true; }
       if (ev.apps.length) lastApps.set(key, ev.apps);
       if (ev.imsi) byImsi.set(ev.imsi, key);
       if (ev.tel) byTel.set(ev.tel, key);
-      if (ev.ip) { const o = byIp.get(ev.ip); if (o) { o.key = key; o.ts = ev.ts; } else byIp.set(ev.ip, { key, ts: ev.ts }); }
-      lastKey = key; lastTs = ev.ts; lastEap = eap;
+      if (ev.ip) byIp.set(ev.ip, { key, ts: ev.ts, fi: ev.fi });
+      lastKey = key; lastTs = ev.ts; lastEap = eap; lastFi = ev.fi;
     }
   }
 
@@ -313,7 +338,7 @@
     return out;
   }
   const EMPTY_LIST = Object.freeze([]);
-  const appKeys = new Map(), stageKeys = new Map();
+  const appKeys = new Map(), stageKeys = new Map(), serviceKeys = new Map();
   function internKey(map, key, make) { let v = map.get(key); if (v === undefined) { v = Object.freeze(make()); map.set(key, v); } return v; }
 
   const FAM_ORDER = ['esim', 'apple', 'rcs', 'voice', 'other'];
@@ -326,6 +351,22 @@
     const appList = [...appSet];
     f.apps = internKey(appKeys, appList.join(','), () => appList);
     f.family = f.apps.map((a) => S.app(a).family).sort((a, b) => FAM_ORDER.indexOf(a) - FAM_ORDER.indexOf(b))[0] || 'other';
+    const platforms = new Set(evs.map((e) => e.plat).filter(Boolean));
+    const platform = platforms.size === 1 ? [...platforms][0] : null;
+    const groups = new Set();
+    for (const e of evs) {
+      const p = e.plat || platform || 'unknown';
+      const kinds = new Set(e.apps.map((a) => S.app(a).family));
+      const categories = [];
+      if (kinds.has('esim') || (kinds.has('apple') && /plan|subscription|eligibility|profile/i.test(e.op || ''))) categories.push(`esim_${p}`);
+      if (kinds.has('rcs')) categories.push(`rcs_${p}`);
+      if (e.transfer) categories.push('transfer');
+      e.groups = internKey(serviceKeys, categories.join(','), () => categories);
+      for (const g of categories) groups.add(g);
+    }
+    const categories = groups.size ? [...groups] : ['other'];
+    f.groups = internKey(serviceKeys, categories.join(','), () => categories);
+    for (const e of evs) if (!e.groups.length && !e.apps.length) e.groups = f.groups;
     const findings = [];
 
     const stages = { auth: 'idle', config: 'idle', eligibility: 'idle', subscription: 'idle', download: 'idle' };
@@ -358,6 +399,7 @@
     const seen = new Map();
     for (let i = 0; i < evs.length; i++) {
       const e = evs[i];
+      if (!e.m || (!e.apps.length && !e.op)) continue;
       const k = `${e.apps.join(',')}|${e.op || ''}|${e.m}`;
       let l = seen.get(k);
       if (!l) seen.set(k, (l = []));
@@ -409,7 +451,7 @@
     if (stages.download === 'ok' || (lastOk && (stages.config === 'ok' || lastEv.as === 6000 || stages.subscription === 'ok'))) f.outcome = 'success';
     else if (Object.values(stages).includes('run') && lastOk) f.outcome = 'pending';
     else if (worst || !lastEv.ok) f.outcome = 'failed';
-    else f.outcome = 'success';
+    else f.outcome = lastEv.m ? 'success' : 'pending';
     if (f.outcome === 'success' && worst && worst.idx === last) f.outcome = 'failed';
     f.rootCause = f.outcome === 'failed'
       ? (worst ? Object.assign({}, worst.def, { eventId: evs[worst.idx].id }) : { title: 'Último paso con error', sev: 'err', code: 'LAST-STEP' })
@@ -436,7 +478,7 @@
     };
     for (const e of events) {
       if (e.apps.length) for (const a of e.apps) byApp[a] = (byApp[a] || 0) + 1; else byApp['—'] = (byApp['—'] || 0) + 1;
-      const fam = familyOf(e.apps);
+      const fam = e.groups.includes('transfer') ? 'transfer' : (e.groups[0] || 'other');
       const bf = byFamily[fam] || (byFamily[fam] = { total: 0, ok: 0 });
       bf.total++; if (e.ok) bf.ok++;
       const st = e.st != null ? String(e.st) : '—';
@@ -466,7 +508,7 @@
     const sorted = lat.subarray(0, nl).sort();
     for (let i = 0; i < nl; i++) { const v = sorted[i]; histo[limits.findIndex((l) => v < l)].n++; }
     const outcomes = { success: 0, failed: 0, pending: 0 };
-    const esim = flows.filter((f) => f.family === 'esim');
+    const esim = flows.filter((f) => f.groups.some((g) => g.startsWith('esim_')));
     for (const f of flows) outcomes[f.outcome]++;
     return {
       total: events.length, ok, successRate: events.length ? ok / events.length : 0,

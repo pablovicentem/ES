@@ -1,7 +1,9 @@
 import http.client
+import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -15,6 +17,7 @@ import server  # noqa: E402  (data dir must be set before import)
 import ssh_sources  # noqa: E402
 from manage_users import ask_password
 from auth_store import UserStore, hash_password, verify_password
+from credential_store import CredentialError
 
 PASSWORD = "Sup3rSecretPass!"
 
@@ -130,6 +133,123 @@ class SSHPasswordsTest(unittest.TestCase):
                         {"jump_auth": "other"}, {"jump": "host:0"}, {"jump": "host:65536"}):
             with self.subTest(changes=changes), self.assertRaises(ssh_sources.SourceError):
                 ssh_sources.validate_source(dict(self.src, **changes))
+
+    def test_remember_reuse_and_forget_passwords(self):
+        class FakeCredentials:
+            available = True
+
+            def __init__(self):
+                self.values = {}
+
+            def put(self, account, value):
+                self.values[account] = value
+
+            def get(self, account):
+                return self.values[account]
+
+            def delete(self, account):
+                self.values.pop(account, None)
+
+        vault = FakeCredentials()
+        self.manager.credentials = vault
+        with patch.object(ssh_sources, "SOURCES_FILE", Path(self.tmp.name) / "sources.json"), \
+             patch.object(self.manager, "connected", return_value=False), \
+             patch.object(self.manager, "connect") as connect, \
+             patch.object(self.manager, "disconnect"):
+            src = self.manager.save({k: v for k, v in self.src.items() if k != "id"})
+            self.manager.connect_with_credentials(src, "final-secret", "jump-secret", True)
+            saved = self.manager.get(src["id"])
+            self.assertEqual(saved["saved_passwords"], {"target": True, "jump": True})
+            self.assertNotIn("secret", ssh_sources.SOURCES_FILE.read_text())
+            self.manager.connect_with_credentials(saved, None, None, False)
+            self.assertEqual(connect.call_args.args[1:], ("final-secret", "jump-secret"))
+            edited = self.manager.save(dict(saved, paths=["/other/log*"]))
+            self.assertEqual(edited["saved_passwords"], {"target": True, "jump": True})
+            edited = self.manager.save(dict(edited, host="new.example"))
+            self.assertEqual(edited["saved_passwords"], {"jump": True})
+            self.assertEqual(len(vault.values), 1)
+            self.manager.forget_credentials(src["id"])
+            self.assertEqual(vault.values, {})
+            self.assertEqual(self.manager.get(src["id"])["saved_passwords"], {})
+
+    def test_live_file_requires_configured_existing_inode(self):
+        with patch.object(self.manager, "get", return_value=self.src), \
+             patch.object(self.manager, "remote_files", return_value=[
+                 {"path": "/var/log/es.log", "device": "1", "inode": "42", "size": 20, "mtime": 1}
+             ]), patch.object(self.manager, "_run") as run:
+            generation = self.manager._live_files(self.src)[0]["generation"]
+            _, file = self.manager.live_file(self.src["id"], "1", "42", generation, 15)
+            self.assertEqual(file["path"], "/var/log/es.log")
+            run.assert_called_once()
+            with self.assertRaisesRegex(ssh_sources.SourceError, "truncado"):
+                self.manager.live_file(self.src["id"], "1", "42", generation, 21)
+            with self.assertRaises(ssh_sources.SourceError):
+                self.manager.live_file(self.src["id"], "1", "99", generation, 10)
+            with self.assertRaises(ssh_sources.SourceError):
+                self.manager.live_file(self.src["id"], "1", "../42", generation, 10)
+            with self.assertRaises(ssh_sources.SourceError):
+                self.manager.live_file(self.src["id"], "2", "42", generation, 10)
+
+    def test_live_range_reads_remote_file_and_rejects_truncation(self):
+        logfile = Path(self.tmp.name) / "es.log"
+        logfile.write_bytes(b"0123456789")
+        src = dict(self.src, paths=[str(logfile) + "*"])
+        shell_ssh = [sys.executable, "-c", "import os,sys; os.execv('/bin/sh',['sh','-c',sys.argv[-1]])"]
+        with patch.object(self.manager, "_args", return_value=shell_ssh), \
+             patch.object(self.manager, "_ensure"), \
+             patch.object(self.manager, "get", return_value=src):
+            files = self.manager._live_files(src)
+            self.assertEqual(len(files), 1)
+            generation = files[0]["generation"]
+            _, remote = self.manager.live_file(src["id"], files[0]["device"], files[0]["inode"], generation, 10)
+            with tempfile.TemporaryFile() as err:
+                process = self.manager.open_live_range(src, remote, 10, 3, 4, err)
+                self.assertEqual(process.stdout.read(), b"3456")
+                process.stdout.close()
+                self.assertEqual(process.wait(), 0)
+            rotated = logfile.with_name("es.log.1")
+            logfile.rename(rotated)
+            logfile.write_bytes(b"new")
+            _, moved = self.manager.live_file(src["id"], files[0]["device"], files[0]["inode"], generation, 10)
+            self.assertEqual(moved["path"], str(rotated))
+            rotated.write_bytes(b"short")
+            with self.assertRaisesRegex(ssh_sources.SourceError, "truncado"):
+                self.manager.live_file(src["id"], files[0]["device"], files[0]["inode"], generation, 10)
+            rotated.write_bytes(b"0123456789again")
+            with self.assertRaisesRegex(ssh_sources.SourceError, "truncado"):
+                self.manager.live_file(src["id"], files[0]["device"], files[0]["inode"], generation, 10)
+
+    def test_existing_cached_sync_remains_incremental(self):
+        logfile = Path(self.tmp.name) / "es.log"
+        logfile.write_bytes(b"first\n")
+        src = dict(self.src, paths=[str(logfile)])
+        shell_ssh = [sys.executable, "-c", "import os,sys; os.execv('/bin/sh',['sh','-c',sys.argv[-1]])"]
+
+        def sync():
+            job = {"status": "running", "total": 0, "bytes": 0, "files": []}
+            self.manager._sync(src, [str(logfile)], job)
+            self.assertEqual(job["status"], "done")
+            return job
+
+        with patch.object(ssh_sources, "CACHE_DIR", Path(self.tmp.name) / "cache"), \
+             patch.object(self.manager, "_args", return_value=shell_ssh), \
+             patch.object(self.manager, "_ensure"):
+            first = sync()
+            with logfile.open("ab") as fh:
+                fh.write(b"second\n")
+            second = sync()
+            self.assertEqual(first["bytes"], 6)
+            self.assertEqual(second["bytes"], 7)
+            cachefile = ssh_sources.CACHE_DIR / src["id"] / second["files"][0]["cache"]
+            self.assertEqual(cachefile.read_bytes(), b"first\nsecond\n")
+
+    def test_manual_disconnect_prevents_saved_credential_reconnect(self):
+        with patch("ssh_sources.subprocess.run"), patch.object(self.manager, "connected", return_value=False), \
+             patch.object(self.manager, "connect_with_credentials") as connect:
+            self.manager.disconnect(self.src)
+            with self.assertRaisesRegex(ssh_sources.SourceError, "manualmente"):
+                self.manager._ensure(dict(self.src, saved_passwords={"target": True, "jump": True}))
+            connect.assert_not_called()
 
 
 class ServerTest(unittest.TestCase):
@@ -249,6 +369,65 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("password", stored)
         self.assertNotIn("jump_password", stored)
 
+    def test_api_remembers_reuses_and_forgets_passwords(self):
+        class FakeCredentials:
+            available = True
+
+            def __init__(self):
+                self.values = {}
+
+            def get(self, account):
+                return self.values[account]
+
+            def put(self, account, value):
+                self.values[account] = value
+
+            def delete(self, account):
+                self.values.pop(account, None)
+
+        cookie = self.login()[1].split(";")[0]
+        source = {"host": "target", "user": "targetuser", "auth": "password",
+                  "jump": "jumpuser@bastion", "jump_auth": "password", "paths": ["/var/log/es.log"]}
+        resp, body = self.req("POST", "/api/sources/save", source, {"Cookie": cookie})
+        self.assertEqual(resp.status, 200)
+        sid = json.loads(body)["source"]["id"]
+        vault = FakeCredentials()
+        with patch.object(server.Handler.sources, "credentials", vault), \
+             patch.object(server.Handler.sources, "connected", return_value=False), \
+             patch.object(server.Handler.sources, "connect") as connect:
+            resp, _ = self.req("POST", "/api/sources/connect",
+                               {"id": sid, "password": "final-secret", "jump_password": "jump-secret", "remember": True},
+                               {"Cookie": cookie})
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(len(vault.values), 2)
+            resp, _ = self.req("POST", "/api/sources/connect", {"id": sid}, {"Cookie": cookie})
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(connect.call_args.args[1:], ("final-secret", "jump-secret"))
+            resp, _ = self.req("POST", "/api/sources/forget-credentials", {"id": sid}, {"Cookie": cookie})
+            self.assertEqual(resp.status, 200)
+            self.assertFalse(vault.values)
+
+    def test_credential_store_failure_is_reported(self):
+        class FakeCredentials:
+            available = True
+
+            def put(self, account, value):
+                raise CredentialError("llavero bloqueado")
+
+        cookie = self.login()[1].split(";")[0]
+        source = {"host": "target", "user": "targetuser", "auth": "password", "paths": ["/var/log/es.log"]}
+        resp, body = self.req("POST", "/api/sources/save", source, {"Cookie": cookie})
+        self.assertEqual(resp.status, 200)
+        sid = json.loads(body)["source"]["id"]
+        vault = FakeCredentials()
+        with patch.object(server.Handler.sources, "credentials", vault), \
+             patch.object(server.Handler.sources, "connected", return_value=False), \
+             patch.object(server.Handler.sources, "connect"):
+            resp, body = self.req("POST", "/api/sources/connect",
+                                  {"id": sid, "password": "test-secret", "remember": True}, {"Cookie": cookie})
+        self.assertEqual(resp.status, 400)
+        self.assertIn("Conectado, pero", json.loads(body)["error"])
+
     def test_source_validation_rejects_shell_injection(self):
         cookie = self.login()[1].split(";")[0]
         for bad in ["/var/log/$(id).log", "/var/log/a;rm -rf ~", "relative/es.log", "/var/log/`id`"]:
@@ -277,6 +456,40 @@ class ServerTest(unittest.TestCase):
         resp, _ = self.req("GET", f"/api/cache/{sid}/index.json", headers={"Cookie": cookie})
         self.assertEqual(resp.status, 400)
         resp, _ = self.req("GET", f"/api/cache/{sid}/es.log__1")
+        self.assertEqual(resp.status, 401)
+
+    def test_live_ranges_stream_without_cache(self):
+        cookie = self.login()[1].split(";")[0]
+        sid = "abcdef123456"
+        data = b"0123456789"
+
+        class Process:
+            def __init__(self, content):
+                self.stdout = io.BytesIO(content)
+
+            def wait(self):
+                return 0
+
+            def poll(self):
+                return 0
+
+        def open_range(src, remote, snapshot_size, start, length, stderr):
+            return Process(data[start:start + length])
+
+        with patch.object(server.Handler.sources, "live_file", return_value=({}, {"path": "/log", "inode": "42", "size": 10})), \
+             patch.object(server.Handler.sources, "open_live_range", side_effect=open_range):
+            resp, body = self.req("GET", f"/api/live/{sid}/1/42?size=10",
+                                  headers={"Cookie": cookie, "Range": "bytes=3-6"})
+            self.assertEqual((resp.status, body), (206, b"3456"))
+            self.assertEqual(resp.getheader("Content-Range"), "bytes 3-6/10")
+            self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+            resp, body = self.req("GET", f"/api/live/{sid}/1/42?size=10", headers={"Cookie": cookie})
+            self.assertEqual((resp.status, body), (200, data))
+            resp, _ = self.req("GET", f"/api/live/{sid}/1/42?size=10",
+                               headers={"Cookie": cookie, "Range": "bytes=10-"})
+            self.assertEqual(resp.status, 416)
+        self.assertFalse((Path(ssh_sources.CACHE_DIR) / sid).exists())
+        resp, _ = self.req("GET", f"/api/live/{sid}/1/42?size=10")
         self.assertEqual(resp.status, 401)
 
 

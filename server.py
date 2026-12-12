@@ -13,6 +13,7 @@ import ssl
 import sys
 import threading
 import time
+import tempfile
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from auth_store import UserStore
+from credential_store import CredentialError
 from ssh_sources import SourceError, SourceManager
 
 ROOT = Path(__file__).parent.resolve()
@@ -247,16 +249,77 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, self.sources.status(arg("id")))
             if path == "/api/jobs":
                 return self._json(200, self.sources.job(arg("id")))
+            if path.startswith("/api/live/"):
+                parts = path.split("/")
+                if len(parts) != 6 or not arg("size").isdigit():
+                    raise SourceError("Petición de fichero remoto inválida")
+                return self._serve_live(parts[3], parts[4], parts[5], arg("generation"), int(arg("size")))
             if path.startswith("/api/cache/"):
                 parts = path.split("/")
                 if len(parts) != 5:
                     return self._send(HTTPStatus.NOT_FOUND, b"Not found")
                 return self._serve_range(self.sources.cache_path(parts[3], parts[4]))
-        except SourceError as exc:
+        except (SourceError, CredentialError) as exc:
             return self._json(400, {"error": str(exc)})
         except subprocess.TimeoutExpired:
             return self._json(504, {"error": "El servidor remoto no responde"})
         return self._json(404, {"error": "not found"})
+
+    def _serve_live(self, sid: str, device: str, inode: str, generation: str, size: int):
+        src, remote = self.sources.live_file(sid, device, inode, generation, size)
+        start, end = 0, size - 1
+        status = HTTPStatus.OK
+        rng = self.headers.get("Range")
+        if rng:
+            m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng)
+            if not m:
+                return self._send(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            start = int(m.group(1))
+            end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            if start >= size or end < start:
+                return self._send(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            status = HTTPStatus.PARTIAL_CONTENT
+        length = max(0, end - start + 1)
+        if self.command == "HEAD" or not length:
+            self.send_response(status)
+            self._security_headers()
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            if status == HTTPStatus.PARTIAL_CONTENT:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            return
+        with tempfile.TemporaryFile() as err:
+            process = self.sources.open_live_range(src, remote, size, start, length, err)
+            self.send_response(status)
+            self._security_headers()
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            if status == HTTPStatus.PARTIAL_CONTENT:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            sent = 0
+            try:
+                while sent < length:
+                    chunk = process.stdout.read(min(1 << 20, length - sent))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            finally:
+                if sent < length and process.poll() is None:
+                    process.terminate()
+                process.stdout.close()
+                code = process.wait()
+            if sent != length or code:
+                self.close_connection = True
+                self.log_error("Error al leer el fichero remoto de la fuente %s", sid)
 
     def _api_post(self, path):
         try:
@@ -268,12 +331,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.sources.delete(src["id"])
                 return self._json(200, {"ok": True})
             if path == "/api/sources/connect":
-                self.sources.connect(src, str(data.get("password") or "") or None,
-                                     str(data.get("jump_password") or "") or None)
+                self.sources.connect_with_credentials(src, str(data.get("password") or "") or None,
+                                                      str(data.get("jump_password") or "") or None,
+                                                      data.get("remember") is True)
                 self.log_message("ssh connect source=%s host=%s", src["id"], src["host"])
                 return self._json(200, {"ok": True})
             if path == "/api/sources/disconnect":
                 self.sources.disconnect(src)
+                return self._json(200, {"ok": True})
+            if path == "/api/sources/forget-credentials":
+                self.sources.forget_credentials(src["id"])
                 return self._json(200, {"ok": True})
             if path == "/api/sources/sync":
                 paths = data.get("paths")
@@ -283,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/sources/clear-cache":
                 self.sources.clear_cache(src["id"])
                 return self._json(200, {"ok": True})
-        except SourceError as exc:
+        except (SourceError, CredentialError) as exc:
             return self._json(400, {"error": str(exc)})
         except subprocess.TimeoutExpired:
             return self._json(504, {"error": "El servidor remoto no responde"})

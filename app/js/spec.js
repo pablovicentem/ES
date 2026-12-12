@@ -28,6 +28,13 @@
     voice: { name: 'VoLTE · VoWiFi · SMSoIP', color: '#00d4ff' },
     rcs: { name: 'RCS', color: '#ff9f43' },
     apple: { name: 'Apple ES', color: '#f5f5f7' },
+    esim_android: { name: 'eSIM · Android', color: '#7c5cff' },
+    esim_apple: { name: 'eSIM · Apple', color: '#b18cff' },
+    esim_unknown: { name: 'eSIM · plataforma sin determinar', color: '#8b80ae' },
+    rcs_android: { name: 'RCS · Android', color: '#ff9f43' },
+    rcs_apple: { name: 'RCS · Apple', color: '#ffd166' },
+    rcs_unknown: { name: 'RCS · plataforma sin determinar', color: '#aa885e' },
+    transfer: { name: 'Transferencia · Android / Apple', color: '#00d4ff' },
     other: { name: 'Otros', color: '#8b93b8' }
   };
 

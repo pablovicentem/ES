@@ -1,31 +1,52 @@
 # ES Lens — Entitlement Server Log Intelligence
 
 Analizador web de logs de **Entitlement Server** para eSIM y servicios de operador según
-**GSMA TS.43** (ODSA, VoLTE/VoWiFi/SMSoIP), **RCS** (GSMA RCC.14 / RCC.07) y el **Apple Entitlement Server**.
+**GSMA TS.43** (ODSA), **RCS** (GSMA RCC.14 / RCC.07) y el **Apple Entitlement Server**.
 Acceso protegido por usuario y contraseña.
 
-> 🔒 Los logs se procesan **íntegramente en el navegador** (Web Workers). El servidor sólo sirve
-> la aplicación y gestiona la autenticación: ningún log se sube ni se almacena.
+> 🔒 Los logs se analizan en el navegador (Web Workers). Los ficheros locales permanecen en el
+> navegador. Los logs SSH pasan por el servidor de ES Lens; puedes analizarlos sin copia local o
+> elegir descargarlos a su caché. Los datos analizados ocupan memoria del navegador.
 
 ## Servidores SSH y tiempo real (como MobaXterm, pero con gráficas)
 
 En **⌁ Servidores SSH** das de alta cada servidor del Entitlement Server: host, puerto, usuario,
 jump host opcional y rutas de logs con comodines (`/var/log/es/es.log*`).
 
+- Puedes mantener varios servidores conectados a la vez. **Conectar servidores disponibles**
+  intenta abrirlos con las claves del sistema o contraseñas ya guardadas; los que necesiten
+  contraseñas nuevas deben conectarse individualmente. **Analizar logs de todos los conectados**
+  añade al análisis todos los ficheros sin comprimir que coinciden con sus rutas. Para analizar
+  un subconjunto, selecciona los ficheros en cada servidor y pulsa **Analizar sin copia local**;
+  las selecciones se acumulan en una misma sesión.
 - **Autenticación**: configura por separado clave / agente SSH / `~/.ssh/config` o contraseña para el
   servidor final y para el bastión. Si ambos usan contraseña, se pedirán las dos al conectar.
-  Se usan para abrir conexiones OpenSSH persistentes (ControlMaster, hasta 8 h) y no se guardan en la
-  configuración; durante la conexión se utilizan ficheros temporales privados que se eliminan al terminar.
+  Se usan para abrir conexiones OpenSSH persistentes (ControlMaster, hasta 8 h); durante la conexión
+  se utilizan ficheros temporales privados que se eliminan al terminar. En macOS puedes marcar
+  **Guardar contraseñas en el llavero de macOS**: se guardan en el llavero del usuario del sistema que
+  ejecuta el servidor, no en la configuración ni en el repositorio, y se reutilizan al reconectar.
+  El botón **Olvidar contraseñas** las elimina del llavero. En Linux/WSL esta opción no está disponible.
+  Las fuentes, conexiones y contraseñas guardadas son compartidas por los usuarios de esta instalación:
+  no expongas ES Lens a usuarios que no deban acceder a los servidores SSH.
   Las claves y la configuración SSH son las de la máquina que ejecuta `server.py`.
 - **⇆ Comparar con el servidor**: lista los ficheros remotos y te dice si tu copia está *Al día*,
   *Hay datos nuevos (+X MB)*, es *Nuevo* o *Nuevo (rotación)*.
-- **⇩ Descargar y analizar**: sólo se transfieren los **bytes nuevos** (`tail -c +offset`, comprimido
+- **▶ Analizar sin copia local**: lee los archivos a través de SSH, en streaming hacia el navegador,
+  sin guardar una copia en `data/cache/`. Los datos sí se transfieren por la red y se mantienen en
+  memoria para el análisis. Al abrir un evento se relee el fragmento remoto: si el fichero se ha
+  truncado, movido fuera de las rutas configuradas o eliminado, su detalle puede no estar disponible.
+  Las cachés creadas anteriormente no se eliminan automáticamente; usa **Vaciar caché local** si procede.
+- **⇩ Descargar y analizar** (opcional): sólo se transfieren los **bytes nuevos** (`tail -c +offset`, comprimido
   por SSH) a una caché local (`data/cache/`) y el navegador analiza **sólo lo añadido**, sin perder
   peticiones que aún esperan su respuesta ni duplicar eventos.
 - **⟳ Actualizar** (barra superior) o **actualización automática** cada 15 s / 30 s / 1 min / 5 min:
   gráficas, incidencias y contadores casi en tiempo real.
-- **Rotación de logs**: un fichero renombrado por logrotate conserva su caché (se identifica por
-  inode), el nuevo `es.log` se añade solo y el rotado se cierra. Los `.gz` rotados no se añaden
+- **Ver log** abre el texto de un fichero remoto sin comprimir, en bloques de hasta 64 KiB, con
+  botones para navegar y volver a los últimos datos. Los `.gz` se pueden analizar, pero no abrir
+  en esta vista de texto.
+- **Rotación de logs**: se identifica el fichero por inode; en modo caché el fichero renombrado
+  conserva su copia. El nuevo `es.log` se añade si está activada la opción de añadir ficheros nuevos,
+  y el rotado se cierra. Los `.gz` rotados no se añaden
   automáticamente (suelen ser copias de lo que ya tienes).
 
 Requisitos: cliente OpenSSH en la máquina donde corre `server.py` (macOS/Linux; en Windows usar WSL).
@@ -40,6 +61,21 @@ desplegables y completa cada campo al conectar. Los desafíos interactivos adici
 no están soportados.
 
 ## Incidencias, contadores y búsqueda por teléfono
+
+- **Búsqueda por IMEI**: carga los ficheros que quieras comparar y escribe el IMEI completo en
+  la búsqueda. En **Flujos** verás los servicios observados, el diagrama y los registros con su
+  servidor y fichero; selecciona **Ver log** para abrir el original. El diagrama muestra como
+  máximo 80 registros por flujo; el resto está en **Eventos**.
+- La correlación utiliza los identificadores presentes en el log. Los registros de distintos
+  servidores con el mismo identificador de petición/traza se asocian al IMEI cuando hay una
+  única identidad para ese identificador y una marca de tiempo a menos de dos minutos; los IDs
+  ambiguos no se atribuyen. También existen heurísticas de IMSI, teléfono e IP, por lo que hay
+  que verificar el resultado con los logs originales y mantener sincronizados los relojes.
+  Sin identificadores comunes no se puede reconstruir automáticamente el recorrido.
+- Los filtros separan eSIM y RCS por Android y Apple cuando hay evidencia en los logs; si falta,
+  muestran **sin determinar**. Un servicio observado no demuestra por sí solo que esté activo.
+  El filtro **Transferencia · Android / Apple** incluye transferencias detectadas por operación
+  o identificadores de origen/destino; no confirma que ambos extremos sean Android y Apple.
 
 - **⚠ Incidencias**: gráfico apilado de todas las incidencias por tipo en el tiempo. Clic en una barra
   para ampliar ese periodo (y *Reducir zoom*), clic en un tipo para filtrar. La tabla muestra hora,

@@ -225,9 +225,11 @@ async function addFiles({ files: list = [], remotes = [] }, post) {
       for (const e of j.staged) fresh.push(e);
       mergeCounters(info.counters);
       if (j.incremental) {
+        const grew = rec.pendingDesc.size > rec.size;
         rec.desc = rec.pendingDesc; rec.size = rec.desc.size; rec.name = rec.desc.name;
         rec.events += info.events; rec.lines = Math.max(rec.lines || 0, info.resumeLine || info.lines || 0); rec.updated = Date.now();
         if (rec.closing) { rec.closed = true; delete rec.closing; }
+        else if (grew) delete rec.closed;
       } else {
         Object.assign(rec, { status: 'ready', gz: info.gz, mode: info.mode, format: info.format, lines: info.resumeLine || info.lines, events: info.events, ms: info.ms, updated: Date.now() });
       }
@@ -325,7 +327,6 @@ function reanalyze() {
 }
 
 // ---------- queries ----------
-const famOf = (e) => A.familyOf(e.apps);
 const lcCache = new Map();
 const lc = (s) => {
   if (s == null) return '';
@@ -370,7 +371,7 @@ function evMatches(e, toks) {
 function evFilter(f, q) {
   const toks = tokens(q);
   const minSev = f && f.sev !== 'all' ? A.SEV_RANK[f.sev] : 0;
-  return (e) => (!f || f.fam === 'all' || famOf(e) === f.fam) &&
+  return (e) => (!f || f.fam === 'all' || e.groups.includes(f.fam) || (f.fam === 'other' && !e.groups.length)) &&
     (!f || f.res === 'all' || (f.res === 'ok' ? e.ok : !e.ok)) &&
     e.sev >= minSev && evMatches(e, toks);
 }
@@ -379,7 +380,7 @@ function topFinding(e) {
   for (const i of e.f) if (!best || A.SEV_RANK[F[i].sev] > A.SEV_RANK[best.sev]) best = F[i];
   return best && best.sev !== 'ok' ? { sev: best.sev, title: best.title } : null;
 }
-const row = (e) => ({ id: e.id, ts: e.ts, sev: A.SEVS[e.sev], dev: e.dev, tel: e.tel || devTel.get(e.dev) || null, apps: e.apps, rl: e.rl, st: e.st, lat: e.lat, top: topFinding(e) });
+const row = (e) => ({ id: e.id, ts: e.ts, sev: A.SEVS[e.sev], dev: e.dev, tel: e.tel || devTel.get(e.dev) || null, apps: e.apps, groups: e.groups, src: files[e.fi].name, rl: e.rl, st: e.st, lat: e.lat, top: topFinding(e) });
 
 function queryEvents({ f, q, limit }) {
   const pred = evFilter(f, q);
@@ -394,13 +395,13 @@ function queryFlows({ out, fam, q, limit }) {
   let ids = null;
   const toks = tokens(q);
   if (toks.length) { ids = new Set(); for (const e of events) if (evMatches(e, toks)) ids.add(e.fl); }
-  const list = flows.filter((fl) => (out === 'all' || fl.outcome === out) && (fam === 'all' || fl.family === fam) && (!ids || ids.has(fl.id)));
+  const list = flows.filter((fl) => (out === 'all' || fl.outcome === out) && (fam === 'all' || fl.groups.includes(fam)) && (!ids || ids.has(fl.id)));
   list.sort((a, b) => OUT_ORDER[a.outcome] - OUT_ORDER[b.outcome] || (b.start || 0) - (a.start || 0));
   return {
     total: list.length,
     cards: list.slice(0, limit).map((fl) => ({
       id: fl.id, outcome: fl.outcome, model: fl.model, vendor: fl.vendor, device: fl.device, tel: fl.tel || devTel.get(fl.device) || null, n: fl.n,
-      durationMs: fl.durationMs, start: fl.start, apps: fl.apps.slice(0, 5), why: fl.rootCause ? fl.rootCause.title : null
+      durationMs: fl.durationMs, start: fl.start, apps: fl.apps.slice(0, 5), groups: fl.groups, why: fl.rootCause ? fl.rootCause.title : null
     }))
   };
 }
@@ -410,7 +411,7 @@ function queryFlow({ id }) {
   if (!fl) return null;
   return Object.assign({}, fl, {
     tel: fl.tel || devTel.get(fl.device) || null,
-    events: A.flowEvents({ events, order }, fl, 80).map((e) => ({ id: e.id, ts: e.ts, sev: A.SEVS[e.sev], rl: e.rl, rs: e.rs, pl: e.pl, st: e.st, lat: e.lat, ch: e.er === 1, eap: e.erc !== -1, sd: e.sd }))
+    events: A.flowEvents({ events, order }, fl, 80).map((e) => ({ id: e.id, ts: e.ts, src: files[e.fi].name, method: e.m, sev: A.SEVS[e.sev], rl: e.rl, rs: e.rs, pl: e.pl, st: e.st, lat: e.lat, ch: e.er === 1, eap: e.erc !== -1, sd: e.sd }))
   });
 }
 

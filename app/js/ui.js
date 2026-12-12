@@ -20,7 +20,7 @@
     inc: { from: null, to: null, minSev: 3, code: null, stack: [] },
     rules: JSON.parse(localStorage.getItem('eslens.rules') || 'null') || [],
     selSource: null, srcStatus: {}, autoMs: +(localStorage.getItem('eslens.autoMs') || 0), autoNew: localStorage.getItem('eslens.autoNew') !== '0',
-    lastRefresh: null, refreshing: false, editRule: null
+    lastRefresh: null, refreshing: false, editRule: null, logPreview: null
   };
   const hasData = () => !!(st.summary && st.summary.events);
   // Measured ~420 B per compact event and ~120 B per flow in the db worker (Chromium).
@@ -172,7 +172,11 @@
   function seg(name, opts, cur) {
     return `<div class="seg" data-seg="${name}">${opts.map(([v, l]) => `<button data-v="${v}" class="${v === cur ? 'on' : ''}">${l}</button>`).join('')}</div>`;
   }
-  const famOpts = [['all', 'Todas'], ['esim', 'eSIM'], ['voice', 'Voz/SMS'], ['rcs', 'RCS'], ['apple', 'Apple'], ['other', 'Otros']];
+  const famOpts = [['all', 'Todas'], ['esim_android', 'eSIM · Android'], ['esim_apple', 'eSIM · Apple'], ['esim_unknown', 'eSIM · sin determinar'],
+    ['rcs_android', 'RCS · Android'], ['rcs_apple', 'RCS · Apple'], ['rcs_unknown', 'RCS · sin determinar'],
+    ['transfer', 'Transferencia · Android / Apple'], ['other', 'Otros']];
+  const serviceChips = (groups) => (groups || []).filter((g) => g !== 'other').map((g) =>
+    `<span class="b n">${esc(S.FAMILIES[g].name)}</span>`).join(' ');
 
   function render() {
     const gen = ++st.gen;
@@ -263,7 +267,7 @@
     return `<div class="fcard ${f.id === st.selFlow ? 'sel' : ''}" data-flow="${f.id}" style="--c:${SEV_COLOR[cls]}">
       <div class="h"><b>${esc(f.model || f.vendor || 'Dispositivo')}</b><span class="b ${cls}" style="margin-left:auto">${lbl}</span></div>
       <div class="mono dim" style="font-size:11.5px">${f.tel ? `📞 ${esc(mask(f.tel))} · ` : ''}${esc(dev(f.device))} · ${fmt(f.n)} ev · ${dur(f.durationMs)} · ${esc(time(f.start))}</div>
-      <div class="apps">${f.apps.map(appChip).join('')}</div>
+      <div class="apps">${serviceChips(f.groups)} ${f.apps.map(appChip).join('')}</div>
       ${f.why ? `<div class="why">⚠ ${esc(f.why)}</div>` : ''}</div>`;
   }
 
@@ -276,7 +280,7 @@
     if (gen !== undefined && stale(gen)) return;
     if (!f || !$('#flow-detail')) return;
     const [lbl, cls] = OUTCOME[f.outcome];
-    const steps = f.family === 'esim' || f.family === 'apple'
+    const steps = f.groups.some((g) => g.startsWith('esim_') || g === 'transfer')
       ? [['auth', 'Autenticación'], ['eligibility', 'Elegibilidad'], ['subscription', 'Suscripción'], ['download', 'Descarga']]
       : [['auth', 'Autenticación'], ['config', 'Configuración']];
     const icon = { ok: '✓', fail: '✕', run: '…', idle: '·' };
@@ -285,32 +289,45 @@
     $('#flow-detail').innerHTML = `
       <div class="row" style="flex-wrap:wrap"><h2 style="margin:0;font-size:18px">${esc(f.model || f.vendor || 'Dispositivo')}</h2><span class="b ${cls}">${lbl}</span>${f.apps.map(appChip).join(' ')}
         <button class="btn sm ghost" style="margin-left:auto" data-filter-dev="${esc(f.device)}">Ver eventos</button></div>
+      <div class="mt"><b>Servicios observados en estos logs:</b> ${serviceChips(f.groups) || '<span class="dim">Sin determinar</span>'}</div>
+      ${f.groups.includes('transfer') ? '<p class="hint">Se incluyen transferencias detectadas entre dispositivos; comprueba en el log si realmente son entre Android y Apple.</p>' : ''}
       <div class="ids">${ids.map(([k, x]) => `<div><small>${k}</small><span class="mono">${esc(['IMEI', 'IMSI', 'Teléfono'].includes(k) ? mask(x) : x)}</span></div>`).join('')}</div>
       <div class="section-t">Progreso del flujo</div>
       <div class="stepper">${steps.map(([k, l], i) => `${i ? `<div class="step-line ${f.stages[steps[i - 1][0]] === 'ok' ? 'ok' : ''}"></div>` : ''}<div class="step ${f.stages[k]}"><div class="c">${icon[f.stages[k]]}</div>${l}</div>`).join('')}</div>
       ${f.outcome === 'failed' && rc ? `<div class="rootcause"><h4 class="err">Causa raíz: ${esc(rc.title)}</h4><div class="mut">${esc(maskText(rc.detail || ''))}</div>${rc.fix ? `<div class="fix">${esc(maskText(rc.fix))}</div>` : ''}${rc.spec ? `<div class="dim mono" style="margin-top:6px;font-size:11px">${esc(rc.spec)}</div>` : ''}</div>`
-        : f.outcome === 'pending' ? `<div class="rootcause pending"><h4 class="warn">Flujo pendiente de acción del usuario o del operador</h4><div class="mut">${esc(f.pendingWhy || 'Paso intermedio sin completar')}</div></div>`
+        : f.outcome === 'pending' ? `<div class="rootcause pending"><h4 class="warn">Flujo pendiente o sin confirmación en los logs</h4><div class="mut">${esc(f.pendingWhy || 'No se ha observado un paso final concluyente')}</div></div>`
           : `<div class="rootcause ok"><h4 class="ok">Flujo completado correctamente</h4><div class="mut">${fmt(f.n)} intercambios con el Entitlement Server en ${dur(f.durationMs)}</div></div>`}
       ${f.findings.length ? `<div class="section-t">Hallazgos del flujo</div>${f.findings.map(findingHtml).join('')}` : ''}
       <div class="section-t">Diagrama de secuencia <span class="dim" style="text-transform:none;letter-spacing:0">· clic en un mensaje para ver el detalle</span></div>
-      ${seqDiagram(f)}`;
+      ${seqDiagram(f)}
+      <div class="section-t">Registros del flujo <span class="dim" style="text-transform:none;letter-spacing:0">· selecciona uno para abrir el log original</span></div>
+      <div class="tbl-wrap"><table><thead><tr><th>Hora</th><th>Servidor / fichero</th><th>Registro</th><th></th></tr></thead><tbody>${f.events.map((e) =>
+        `<tr data-ev="${e.id}"><td class="mono dim">${esc(time(e.ts))}</td><td class="mono">${esc(e.src)}</td><td>${esc(e.rl)}</td><td><button class="btn sm ghost" data-ev="${e.id}">Ver log</button></td></tr>`).join('')}</tbody></table></div>`;
   }
 
   function seqDiagram(f) {
     const evs = f.events;
-    const W = 900, xD = 110, xE = 470, xB = 800, rowH = 58, top = 56;
+    const W = 900, xD = 110, xE = 470, xB = 800, rowH = 72, top = 56;
     const H = top + evs.length * rowH + 20;
     const showBackend = evs.some((e) => e.eap || e.sd || e.st >= 500);
     let s = `<svg class="seq" viewBox="0 0 ${W} ${H}" width="100%" style="min-width:640px">
       <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="context-stroke"/></marker></defs>`;
     const lane = (x, t, sub) => `<rect x="${x - 80}" y="6" width="160" height="38" rx="10" fill="#151b40" stroke="#2d3466"/><text x="${x}" y="23" text-anchor="middle" style="fill:#e8ecff;font-weight:700;font-size:12.5px">${t}</text><text x="${x}" y="37" text-anchor="middle" style="font-size:10px">${sub}</text><line x1="${x}" x2="${x}" y1="44" y2="${H}" stroke="#2d3466" stroke-dasharray="4 5"/>`;
     s += lane(xD, f.vendor === 'Apple' ? 'Dispositivo Apple' : 'Dispositivo', esc(f.model || 'UE'));
-    s += lane(xE, 'Entitlement Server', f.family === 'apple' ? 'Apple ES API' : 'TS.43');
+    s += lane(xE, 'Entitlement Server', 'TS.43 / Apple ES');
     if (showBackend) s += lane(xB, 'Core / Backend', 'HSS·UDM · BSS · SM-DP+');
     const side = (y, color, label) => `<path d="M${xE} ${y + 6} L${xB - 4} ${y + 6}" stroke="${color}" stroke-dasharray="3 3" marker-end="url(#ar)"/><text x="${(xE + xB) / 2}" y="${y + 2}" text-anchor="middle" class="sub"${color === '#ff5d7a' ? ' style="fill:#ff8aa0"' : ''}>${label}</text>`;
     evs.forEach((ev, i) => {
       const y = top + i * rowH + 14;
       const cResp = SEV_COLOR[ev.sev] || '#8b93b8';
+      if (!ev.method) {
+        s += `<g class="msg" data-ev="${ev.id}"><rect class="hl" x="0" y="${y - 14}" width="${W}" height="${rowH - 4}" fill="#7c5cff12" opacity="0" rx="8"/>
+          <text x="4" y="${y + 4}" class="sub">${esc(ev.ts ? new Date(ev.ts).toLocaleTimeString() : '')}</text>
+          <circle cx="${xE}" cy="${y}" r="4" fill="${cResp}"/>
+          <text x="${xE + 10}" y="${y + 4}" class="lbl">${esc(ev.rl)} · ${esc(ev.pl)}</text>
+          <text x="${xE + 10}" y="${y + 20}" class="sub">${esc(ev.src)}</text></g>`;
+        return;
+      }
       s += `<g class="msg" data-ev="${ev.id}">
         <rect class="hl" x="0" y="${y - 14}" width="${W}" height="${rowH - 4}" fill="#7c5cff12" opacity="0" rx="8"/>
         <text x="4" y="${y + 4}" class="sub">${esc(ev.ts ? new Date(ev.ts).toLocaleTimeString() : '')}</text>
@@ -322,7 +339,8 @@
       if (showBackend && ev.st >= 500) s += side(y, '#ff5d7a', 'backend ✕');
       s += `<line x1="${xE}" x2="${xD + 4}" y1="${y + 22}" y2="${y + 22}" stroke="${cResp}" stroke-width="1.6" stroke-dasharray="${ev.st == null ? '4 4' : ''}" marker-end="url(#ar)"/>
         <text x="${(xD + xE) / 2}" y="${y + 36}" text-anchor="middle" class="lbl" style="fill:${cResp}">${esc(ev.pl)}</text>
-        ${ev.lat != null ? `<text x="${xE + 10}" y="${y + 26}" class="sub">${ev.lat} ms</text>` : ''}</g>`;
+        ${ev.lat != null ? `<text x="${xE + 10}" y="${y + 26}" class="sub">${ev.lat} ms</text>` : ''}
+        <text x="${(xD + xE) / 2}" y="${y + 49}" text-anchor="middle" class="sub">${esc(ev.src)}</text></g>`;
     });
     if (f.n > evs.length) s += `<text x="${W / 2}" y="${H - 4}" text-anchor="middle">… ${fmt(f.n - evs.length)} eventos más (ver explorador)</text>`;
     return s + '</svg>';
@@ -337,14 +355,14 @@
       <div class="filters">${seg('fam', famOpts, st.fEv.fam)}${seg('res', [['all', 'Todos'], ['ok', '✔ OK'], ['err', '✖ Error']], st.fEv.res)}
         ${seg('sev', [['all', 'Cualquier sev.'], ['warn', '≥ Aviso'], ['err', '≥ Error'], ['crit', 'Crítico']], st.fEv.sev)}
         <span class="chip">${fmt(r.total)} eventos</span><button class="btn sm ghost" data-act="csv">⇩ CSV filtrado</button></div>
-      <div class="tbl-wrap"><table><thead><tr><th></th><th>Hora</th><th>Dispositivo</th><th>Servicio</th><th>Operación</th><th>HTTP</th><th>Latencia</th><th>Hallazgo principal</th></tr></thead>
+      <div class="tbl-wrap"><table><thead><tr><th></th><th>Hora</th><th>Dispositivo</th><th>Servicio</th><th>Servidor / fichero</th><th>Operación</th><th>HTTP</th><th>Latencia</th><th>Hallazgo principal</th></tr></thead>
       <tbody>${r.rows.map(evRow).join('')}</tbody></table>
       ${r.total > r.rows.length ? `<button class="btn more" data-act="more">Mostrar más (${fmt(r.total - r.rows.length)} restantes)</button>` : ''}
       ${!r.total ? '<div class="empty-mini">Ningún evento coincide con los filtros</div>' : ''}</div>`;
   }
   function evRow(e) {
     return `<tr data-ev="${e.id}"><td><span class="dot ${e.sev}"></span></td><td class="mono dim">${esc(time(e.ts))}</td>
-      <td class="mono trunc" style="max-width:190px">${esc(dev(e.dev))}${e.tel ? `<div class="dim" style="font-size:11px">📞 ${esc(mask(e.tel))}</div>` : ''}</td><td>${e.apps.slice(0, 3).map(appChip).join(' ')}</td>
+      <td class="mono trunc" style="max-width:190px">${esc(dev(e.dev))}${e.tel ? `<div class="dim" style="font-size:11px">📞 ${esc(mask(e.tel))}</div>` : ''}</td><td>${serviceChips(e.groups)} ${e.apps.slice(0, 3).map(appChip).join(' ')}</td><td class="mono trunc" style="max-width:200px" title="${esc(e.src)}">${esc(e.src)}</td>
       <td class="trunc" style="max-width:240px">${esc(e.rl)}</td><td>${httpBadge(e.st)}</td>
       <td class="mono ${e.lat > 3000 ? 'warn' : 'dim'}">${e.lat != null ? e.lat + ' ms' : '—'}</td>
       <td class="trunc ${e.top ? e.top.sev : ''}">${e.top ? esc(e.top.title) : '<span class="dim">—</span>'}</td></tr>`;
@@ -512,6 +530,8 @@
   };
   const loadedKey = (sid, cache) => `${sid}|${cache}`;
   const loadedRemote = () => new Map((st.summary ? st.summary.files : []).filter((f) => f.remote && f.status === 'ready').map((f) => [f.key, f]));
+  const directRecord = (live, sid, file) => [...live.values()].reverse().find((f) =>
+    f.sid === sid && f.desc && f.desc.direct && f.desc.device === file.device && f.desc.inode === file.inode);
 
   // ----- sources view -----
   async function renderSources(v, gen) {
@@ -525,13 +545,15 @@
       <div class="src-grid">
         <div>
           <button class="btn primary" data-src-act="new" style="width:100%;margin-bottom:12px">＋ Nuevo servidor</button>
+          ${sources.length ? `<button class="btn sm" data-src-act="connect-available" style="width:100%;margin-bottom:8px">Conectar servidores disponibles</button>
+          <button class="btn sm" data-src-act="stream-connected" style="width:100%;margin-bottom:12px">Analizar logs de todos los conectados</button>` : ''}
           ${sources.map((x) => `<div class="scard ${x.id === st.selSource ? 'sel' : ''}" data-src-sel="${x.id}">
             <div class="row"><span class="dot ${x.connected ? 'ok' : ''}" style="${x.connected ? '' : 'background:var(--dim)'}"></span><b>${esc(x.name)}</b>
               <span class="b n" style="margin-left:auto">${x.auth === 'password' ? '🔑 contraseña' : '🗝 clave'}</span></div>
             <div class="mono dim" style="font-size:12px;margin-top:4px">${esc(x.user)}@${esc(x.host)}:${x.port}${x.jump ? ` · vía ${esc(x.jump)}` : ''}</div>
             <div class="paths">${x.paths.map(esc).join('<br>')}</div>
             <div class="dim" style="font-size:11.5px;margin-top:6px">${[...live.values()].filter((f) => f.sid === x.id).length} fichero(s) en análisis</div>
-          </div>`).join('') || `<div class="card"><div class="empty-mini">Añade el servidor donde están los logs del Entitlement Server.<br><br>Usa tus claves SSH / <code>~/.ssh/config</code> o una contraseña (no se guarda).</div></div>`}
+          </div>`).join('') || `<div class="card"><div class="empty-mini">Añade los servidores donde están los logs del Entitlement Server.<br><br>Usa tus claves SSH / <code>~/.ssh/config</code> o una contraseña, con guardado opcional en macOS.</div></div>`}
         </div>
         <div class="card" id="src-panel">${sel ? sourcePanel(sel, live) : '<div class="empty-mini">Selecciona o crea un servidor</div>'}</div>
       </div>`;
@@ -547,29 +569,43 @@
         ${x.connected ? `<button class="btn sm" data-src-act="status" data-id="${x.id}">⇆ Comparar con el servidor</button>
           <button class="btn sm ghost" data-src-act="disconnect" data-id="${x.id}">Desconectar</button>`
         : `<button class="btn sm primary" data-src-act="connect" data-id="${x.id}">Conectar</button>`}
+        ${(x.saved_passwords && (x.saved_passwords.target || x.saved_passwords.jump)) ? `<button class="btn sm ghost" data-src-act="forget-credentials" data-id="${x.id}">Olvidar contraseñas</button>` : ''}
         <button class="btn sm ghost" data-src-act="edit" data-id="${x.id}">Editar</button>
         <button class="btn sm ghost" data-src-act="delete" data-id="${x.id}">🗑</button></div>`;
     if (!x.connected) return head + `<div class="empty-mini">Conecta para ver los logs disponibles en el servidor.</div>`;
     if (!status) return head + '<div class="empty-mini"><div class="ring sm"></div>Listando ficheros remotos…</div>';
     const rows = status.files.map((f) => {
-      const [lbl, cls] = STATE[f.state] || [f.state, 'n'];
-      const inA = live.get(loadedKey(x.id, f.cache));
-      const preselect = f.state !== 'synced' && !f.gz && (inA || f === status.files.find((y) => !y.gz));
+      const direct = directRecord(live, x.id, f);
+      const inA = direct || live.get(loadedKey(x.id, f.cache));
+      const state = direct ? (f.generation !== direct.desc.generation ? 'changed' :
+        f.size === direct.size ? 'synced' : f.size > direct.size ? 'behind' : 'changed') : f.state;
+      const [lbl, cls] = STATE[state] || [state, 'n'];
+      const preselect = state !== 'synced' && !f.gz && (inA || f === status.files.find((y) => !y.gz));
       return `<tr><td><input type="checkbox" class="src-pick" value="${esc(f.path)}" ${preselect ? 'checked' : ''}></td>
         <td class="mono" title="${esc(f.path)}">${esc(f.path.split('/').pop())}${f.renamedFrom ? `<div class="dim" style="font-size:11px">antes ${esc(f.renamedFrom.split('/').pop())}</div>` : ''}</td>
         <td>${bytes(f.size)}</td><td class="dim">${esc(time(f.mtime * 1000))}</td>
-        <td><span class="b ${cls}">${lbl}</span>${f.pending && f.state === 'behind' ? ` <span class="dim">+${bytes(f.pending)}</span>` : ''}</td>
-        <td>${inA ? `<span class="ok">✓ ${fmt(inA.events)} ev</span>` : '<span class="dim">—</span>'}${f.gz ? ' <span class="b n">gz</span>' : ''}</td></tr>`;
+        <td><span class="b ${cls}">${lbl}</span>${state === 'behind' ? ` <span class="dim">+${bytes(direct ? f.size - direct.size : f.pending)}</span>` : ''}</td>
+        <td>${inA ? `<span class="ok">✓ ${fmt(inA.events)} ev</span>` : '<span class="dim">—</span>'}${f.gz ? ' <span class="b n">gz</span>' : ''}</td>
+        <td>${f.gz ? '<span class="dim">—</span>' : `<button class="btn sm ghost" data-src-act="preview" data-id="${x.id}" data-path="${esc(f.path)}">Ver log</button>`}</td></tr>`;
     }).join('');
+    const preview = st.logPreview && st.logPreview.sid === x.id ? st.logPreview : null;
     return head + `
       <div class="row mt" style="flex-wrap:wrap"><span class="dim">Comprobado ${esc(time(status.checkedAt * 1000))}</span>
         <span style="margin-left:auto"></span>
         <button class="btn sm ghost" data-src-act="pick-active">Seleccionar activos</button>
         <button class="btn sm ghost" data-src-act="pick-all">Todos</button>
-        <button class="btn sm primary" data-src-act="sync" data-id="${x.id}">⇩ Descargar y analizar seleccionados</button></div>
-      <div class="tbl-wrap mt" style="max-height:none"><table><thead><tr><th></th><th>Fichero</th><th>Tamaño</th><th>Modificado</th><th>Estado</th><th>En análisis</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="6" class="empty-mini">Ningún fichero coincide con las rutas</td></tr>'}</tbody></table></div>
-      <p class="hint mt">Solo se transfieren los bytes nuevos (comprimidos por SSH) y se analizan de forma incremental. Un fichero renombrado por logrotate conserva su caché.
+        <button class="btn sm primary" data-src-act="stream" data-id="${x.id}">▶ Analizar sin copia local</button>
+        <button class="btn sm" data-src-act="sync" data-id="${x.id}">⇩ Descargar y analizar seleccionados</button></div>
+      <div class="tbl-wrap mt" style="max-height:none"><table><thead><tr><th></th><th>Fichero</th><th>Tamaño</th><th>Modificado</th><th>Estado</th><th>En análisis</th><th></th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="7" class="empty-mini">Ningún fichero coincide con las rutas</td></tr>'}</tbody></table></div>
+      ${preview ? `<div class="mt"><div class="row" style="flex-wrap:wrap"><b>Log: ${esc(preview.path)}</b><span class="dim">Bytes ${fmt(preview.start)}–${fmt(preview.end)} de ${fmt(preview.size)}</span>
+        <button class="btn sm ghost" data-src-act="preview-prev" ${preview.start === 0 ? 'disabled' : ''}>← Anterior</button>
+        <button class="btn sm ghost" data-src-act="preview-next" ${preview.end >= preview.size ? 'disabled' : ''}>Siguiente →</button>
+        <button class="btn sm" data-src-act="preview-refresh">⟳ Últimos</button>
+        <button class="btn sm ghost" data-src-act="preview-close">Cerrar</button></div>
+        <pre class="raw">${esc(maskText(preview.text))}</pre></div>` : ''}
+      <p class="hint mt">El análisis sin copia local lee por SSH y procesa en el navegador; los datos se transfieren, pero no se guardan en la caché del servidor. Si un fichero cambia o desaparece, sus detalles pueden dejar de estar disponibles.
+        La descarga opcional usa una caché local e incluye únicamente los bytes nuevos.
         Los <code>.gz</code> rotados suelen ser copias de lo que ya tienes: añádelos solo si necesitas histórico.</p>
       <div class="row mt"><label class="switch"><input type="checkbox" id="auto-new" ${st.autoNew ? 'checked' : ''}><span></span>Al actualizar, añadir automáticamente ficheros nuevos (rotación)</label>
         <button class="btn sm ghost" data-src-act="clear-cache" data-id="${x.id}" style="margin-left:auto">Vaciar caché local</button></div>`;
@@ -579,6 +615,35 @@
     st.srcStatus[sid] = await api(`/api/sources/files?id=${encodeURIComponent(sid)}`);
     if (st.view === 'sources') render();
     return st.srcStatus[sid];
+  }
+
+  async function previewLog(sid, selected, page = 'last') {
+    const status = await api(`/api/sources/files?id=${encodeURIComponent(sid)}`);
+    st.srcStatus[sid] = status;
+    const file = status.files.find((f) => f.device === selected.device && f.inode === selected.inode);
+    if (!file) throw new Error('El fichero ya no está disponible en las rutas configuradas');
+    if (page !== 'last' && file.generation !== selected.generation) {
+      throw new Error('El fichero ha cambiado; pulsa «Últimos» para volver a abrirlo');
+    }
+    const chunk = 65536, old = st.logPreview;
+    let start = page === 'prev' && old ? Math.max(0, old.start - chunk) :
+      page === 'next' && old ? old.end : Math.max(0, file.size - chunk);
+    start = Math.min(start, Math.max(0, file.size - 1));
+    const end = Math.min(file.size, start + chunk);
+    let text = '';
+    if (end > start) {
+      const url = `/api/live/${encodeURIComponent(sid)}/${encodeURIComponent(file.device)}/${encodeURIComponent(file.inode)}?size=${file.size}&generation=${encodeURIComponent(file.generation)}`;
+      const r = await fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { Range: `bytes=${start}-${end - 1}` } });
+      if (r.status !== 206) {
+        const detail = (r.headers.get('Content-Type') || '').includes('application/json') ? (await r.json()).error : `HTTP ${r.status}`;
+        throw new Error(detail || `HTTP ${r.status}`);
+      }
+      const data = await r.arrayBuffer();
+      if (data.byteLength !== end - start) throw new Error('Lectura incompleta del fichero');
+      text = new TextDecoder().decode(data);
+    }
+    st.logPreview = { sid, device: file.device, inode: file.inode, generation: file.generation, path: file.path, size: file.size, start, end, text };
+    if (st.view === 'sources' && st.selSource === sid) render();
   }
 
   function sourceForm(x) {
@@ -596,18 +661,20 @@
       <label>Jump host / bastión (opcional)<input name="jump" value="${esc(x.jump || '')}" placeholder="usuario@bastion:22"></label>
       <label>Autenticación del bastión (si se usa)<select name="jump_auth"><option value="key" ${x.jump_auth !== 'password' ? 'selected' : ''}>Clave / agente SSH</option><option value="password" ${x.jump_auth === 'password' ? 'selected' : ''}>Contraseña</option></select></label>
       <label>Rutas de logs (una por línea, admite * ? [ ])<textarea name="paths" placeholder="/var/log/entitlement/es.log*&#10;/opt/es/logs/access-*.log">${esc((x.paths || []).join('\n'))}</textarea></label>
-      <div class="hint">Las contraseñas se solicitan al conectar y no se guardan en la configuración. Las conexiones SSH pueden permanecer abiertas hasta 8 h.</div>
+      <div class="hint">Las contraseñas pueden guardarse opcionalmente en el llavero de macOS al conectar. Las conexiones SSH pueden permanecer abiertas hasta 8 h.</div>
       <div class="row"><button class="btn primary" type="submit">Guardar</button></div></form>`;
     openDrawer();
   }
 
   function connectForm(x) {
+    const saved = x.saved_passwords || {};
     $('#drawer-title').innerHTML = `<b>Conectar a ${esc(x.name)}</b><div class="mono dim" style="font-size:12px;margin-top:4px">${esc(x.user)}@${esc(x.host)}:${x.port}</div>`;
     $('#drawer-tabs').hidden = true;
     $('#drawer-body').innerHTML = `<form class="form" id="connect-form"><input type="hidden" name="id" value="${esc(x.id)}">
-      ${x.jump && x.jump_auth === 'password' ? `<label>Contraseña del bastión (${esc(x.jump)})<input name="jump_password" type="password" autocomplete="off" required></label>` : ''}
-      ${x.auth === 'password' ? `<label>Contraseña del servidor final (${esc(x.user)}@${esc(x.host)})<input name="password" type="password" autocomplete="off" required></label>` : ''}
-      <div class="hint">Se usan para abrir las sesiones SSH y no se guardan en la configuración.</div>
+      ${x.jump && x.jump_auth === 'password' ? `<label>Contraseña del bastión (${esc(x.jump)})<input name="jump_password" type="password" autocomplete="off" ${saved.jump ? 'placeholder="Guardada en el llavero; déjala vacía para usarla"' : 'required'}></label>` : ''}
+      ${x.auth === 'password' ? `<label>Contraseña del servidor final (${esc(x.user)}@${esc(x.host)})<input name="password" type="password" autocomplete="off" ${saved.target ? 'placeholder="Guardada en el llavero; déjala vacía para usarla"' : 'required'}></label>` : ''}
+      ${x.credential_store_available ? `<label><span><input name="remember" type="checkbox"> Guardar contraseñas en el llavero de macOS</span></label>` : '<div class="hint">El guardado seguro de contraseñas solo está disponible en macOS.</div>'}
+      <div class="hint">Cualquier usuario con acceso a esta instalación puede usar las contraseñas guardadas para conectar. No se guardan en la configuración.</div>
       <div class="row"><button class="btn primary" type="submit">Conectar</button></div></form>`;
     openDrawer();
     setTimeout(() => { const i = $('#connect-form input[type=password]'); if (i) i.focus(); }, 50);
@@ -623,18 +690,34 @@
     }
   }
 
-  /** Download (only new bytes) and analyse the given remote paths of each source. plan: [{ sid, paths }] */
+  /** Analyse selected remote files, either directly or through the local cache. */
   async function syncAndLoad(plan, { quiet = false } = {}) {
     if (st.busy) { if (!quiet) toast('Espera a que termine la carga en curso'); return; }
     st.busy = true;
     updateChrome();
     try {
       const remotes = [];
-      for (const { sid, paths, finals } of plan) {
+      for (const { sid, paths, finals, direct } of plan) {
         if (!paths.length) continue;
-        const { job } = await api('/api/sources/sync', { id: sid, paths });
-        const j = await pollJob(job, 'Descargando');
-        for (const f of j.files) if (f.cache) remotes.push({ key: loadedKey(sid, f.cache), url: f.url, name: f.name, size: f.size, gz: f.gz, sid, cache: f.cache, final: !!(finals && finals.has(f.path)) });
+        if (direct) {
+          const status = st.srcStatus[sid] || await api(`/api/sources/files?id=${encodeURIComponent(sid)}`);
+          const live = loadedRemote();
+          for (const path of paths) {
+            const f = status.files.find((item) => item.path === path);
+            if (!f) throw new Error(`El fichero ya no está disponible: ${path}`);
+            const rec = directRecord(live, sid, f);
+            const cache = rec && rec.desc.generation === f.generation && f.size >= rec.size ? rec.cache : `live-${f.device}-${f.inode}-${f.generation}`;
+            remotes.push({ key: loadedKey(sid, cache), url: `/api/live/${encodeURIComponent(sid)}/${encodeURIComponent(f.device)}/${encodeURIComponent(f.inode)}?size=${f.size}&generation=${encodeURIComponent(f.generation)}`,
+              name: `${status.source.name}:${f.path}`, size: f.size, gz: f.gz, sid, cache, direct: true, device: f.device, inode: f.inode, generation: f.generation, path: f.path,
+              final: !!(finals && finals.has(f.path)) });
+          }
+        } else {
+          const { job } = await api('/api/sources/sync', { id: sid, paths });
+          const j = await pollJob(job, 'Descargando');
+          const errors = j.files.filter((f) => f.error).map((f) => `${f.path}: ${f.error}`);
+          if (errors.length) throw new Error(errors.join(' · '));
+          for (const f of j.files) if (f.cache) remotes.push({ key: loadedKey(sid, f.cache), url: f.url, name: f.name, size: f.size, gz: f.gz, sid, cache: f.cache, final: !!(finals && finals.has(f.path)) });
+        }
       }
       if (!remotes.length) return;
       const r = await ask('add', { remotes });
@@ -669,9 +752,22 @@
           if (rec && !rec.closed && (f.renamedFrom || (f.state === 'synced' && Date.now() / 1000 - f.mtime > 600))) { finals.add(f.path); return true; }
           if (f.state === 'synced') return false;
           if (rec) return true;
-          return st.autoNew && !f.gz && (f.state === 'new' || f.state === 'rotated');
+          return [...live.values()].some((v) => v.sid === sid && !(v.desc && v.desc.direct)) &&
+            st.autoNew && !f.gz && (f.state === 'new' || f.state === 'rotated');
         }).map((f) => f.path);
         plan.push({ sid, paths, finals });
+        const directFinals = new Set();
+        const hasDirect = [...live.values()].some((v) => v.sid === sid && v.desc && v.desc.direct);
+        const directPaths = status.files.filter((f) => {
+          const rec = directRecord(live, sid, f);
+          if (rec && (f.generation !== rec.desc.generation || f.size < rec.size)) return true;
+          if (rec && !rec.closed && (rec.desc.path !== f.path || (f.size === rec.size && Date.now() / 1000 - f.mtime > 600))) {
+            directFinals.add(f.path); return true;
+          }
+          if (rec) return f.size > rec.size;
+          return hasDirect && st.autoNew && !f.gz;
+        }).map((f) => f.path);
+        plan.push({ sid, paths: directPaths, finals: directFinals, direct: true });
       }
       if (plan.some((p) => p.paths.length)) { await syncAndLoad(plan, { quiet }); for (const sid of sids) delete st.srcStatus[sid]; }
       else { st.lastRefresh = Date.now(); if (!quiet) toast('Todo al día: no hay datos nuevos en los servidores'); }
@@ -879,7 +975,7 @@
       clearTimeout(deb);
       deb = setTimeout(() => {
         st.q = e.target.value.trim(); st.evLimit = PAGE;
-        if (hasData() && !['flows', 'events'].includes(st.view) && st.q) st.view = 'events';
+        if (hasData() && !['flows', 'events'].includes(st.view) && st.q) st.view = /^\d{14,16}$/.test(st.q) ? 'flows' : 'events';
         render();
       }, 300);
     });
@@ -1017,6 +1113,35 @@
       const a = sa.dataset.srcAct, id = sa.dataset.id;
       const getSrc = async () => (await api('/api/sources')).sources.find((x) => x.id === id);
       if (a === 'new') sourceForm(null);
+      else if (a === 'connect-available') {
+        const { sources } = await api('/api/sources');
+        const failed = [], pending = sources.filter((s) => !s.connected);
+        sa.disabled = true;
+        try {
+          for (const source of pending) {
+            try { await api('/api/sources/connect', { id: source.id }); delete st.srcStatus[source.id]; }
+            catch (err) { failed.push(`${source.name}: ${err.message}`); }
+          }
+        } finally { sa.disabled = false; render(); }
+        if (failed.length) toast('Conecta manualmente los que necesitan atención: ' + failed.join(' · '), true);
+        else toast(pending.length ? `${pending.length} servidor(es) conectado(s)` : 'Los servidores ya están conectados');
+      } else if (a === 'stream-connected') {
+        const connected = (await api('/api/sources')).sources.filter((s) => s.connected);
+        if (!connected.length) { toast('Conecta primero al menos un servidor', true); return true; }
+        const plan = [];
+        for (const source of connected) {
+          const status = await api(`/api/sources/files?id=${encodeURIComponent(source.id)}`);
+          st.srcStatus[source.id] = status;
+          plan.push({ sid: source.id, paths: status.files.filter((f) => !f.gz).map((f) => f.path), direct: true });
+        }
+        const count = plan.reduce((n, p) => n + p.paths.length, 0);
+        if (!count) { toast('No hay ficheros sin comprimir en las rutas configuradas', true); return true; }
+        if (confirm(`Se analizarán ${count} fichero(s) sin comprimir de ${connected.length} servidor(es). Los datos se transferirán al navegador. ¿Continuar?`)) {
+          await syncAndLoad(plan);
+          for (const source of connected) delete st.srcStatus[source.id];
+          if (st.view === 'sources') render();
+        }
+      }
       else if (a === 'edit') sourceForm(await getSrc());
       else if (a === 'delete') {
         if (confirm('¿Eliminar este servidor? (los ficheros ya analizados se mantienen hasta que los quites)')) { await api('/api/sources/delete', { id }); delete st.srcStatus[id]; render(); }
@@ -1025,12 +1150,24 @@
         if (x.auth === 'password' || (x.jump && x.jump_auth === 'password')) connectForm(x);
         else { toast('Conectando…'); await api('/api/sources/connect', { id }); delete st.srcStatus[id]; render(); }
       } else if (a === 'disconnect') { await api('/api/sources/disconnect', { id }); delete st.srcStatus[id]; render(); }
+      else if (a === 'preview') {
+        const file = (st.srcStatus[id] || { files: [] }).files.find((f) => f.path === sa.dataset.path);
+        if (!file) throw new Error('El fichero ya no está disponible');
+        await previewLog(id, file);
+      } else if (a === 'preview-prev' || a === 'preview-next' || a === 'preview-refresh') {
+        if (st.logPreview) await previewLog(st.logPreview.sid, st.logPreview, a === 'preview-prev' ? 'prev' : a === 'preview-next' ? 'next' : 'last');
+      } else if (a === 'preview-close') { st.logPreview = null; render(); }
+      else if (a === 'forget-credentials') {
+        if (confirm('¿Eliminar las contraseñas guardadas de este servidor del llavero?')) {
+          await api('/api/sources/forget-credentials', { id }); render(); toast('Contraseñas eliminadas del llavero');
+        }
+      }
       else if (a === 'status') { delete st.srcStatus[id]; render(); }
       else if (a === 'pick-active' || a === 'pick-all') $$('.src-pick').forEach((c) => { c.checked = a === 'pick-all' || !c.value.endsWith('.gz'); });
-      else if (a === 'sync') {
+      else if (a === 'sync' || a === 'stream') {
         const paths = $$('.src-pick').filter((c) => c.checked).map((c) => c.value);
         if (!paths.length) { toast('Selecciona al menos un fichero'); return true; }
-        await syncAndLoad([{ sid: id, paths }]);
+        await syncAndLoad([{ sid: id, paths, direct: a === 'stream' }]);
         delete st.srcStatus[id];
         if (st.view === 'sources') render();
       } else if (a === 'clear-cache') {
@@ -1058,7 +1195,7 @@
           toast('Servidor guardado. Pulsa Conectar.');
         } else if (fid === 'connect-form') {
           f.querySelector('button').disabled = true;
-          await api('/api/sources/connect', { id: data.id, password: data.password, jump_password: data.jump_password });
+          await api('/api/sources/connect', { id: data.id, password: data.password, jump_password: data.jump_password, remember: data.remember === 'on' });
           f.reset();
           closeDrawer(); delete st.srcStatus[data.id]; render();
           toast('Conectado');

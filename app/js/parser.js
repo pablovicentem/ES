@@ -328,6 +328,8 @@
     let kv;
     const noUrl = ev.url ? body.replace(ev.url, ' ') : body;
     while ((kv = RE_KV_PARAM.exec(noUrl))) if (!(kv[1] in ev.query)) ev.query[kv[1]] = safeDecode(kv[2]);
+    const imei = /\bimei\s*["']?\s*[=:]\s*["']?(\d{14,16})\b/i.exec(noUrl);
+    if (imei && !ev.query.terminal_id) ev.query.terminal_id = imei[1];
     return ev;
   }
 
@@ -371,6 +373,8 @@
     ev.clientIp = pick('client_ip', 'clientip', 'remote_addr', 'remote_ip', 'ip', 'client.ip', 'source.ip') ?? null;
     ev.ua = pick('user_agent', 'useragent', 'http_user_agent', 'user-agent', 'ua') ?? null;
     if (ev.requestId != null) ev.requestId = String(ev.requestId);
+    const imei = pick('imei');
+    if (!ev.query.terminal_id && imei != null && /^\d{14,16}$/.test(String(imei))) ev.query.terminal_id = String(imei);
 
     for (const [k, v] of Object.entries(flat)) {
       const short = k.split('.').pop();
@@ -401,6 +405,7 @@
       const sub = parseTextRecord(s, src);
       for (const { obj: o, raw: r } of extractJsonObjects(s)) absorbJson(ev, o, r, hint);
       if (!ev.method && sub.method) { ev.method = sub.method; ev.url = sub.url; ev.path = sub.path; Object.assign(ev.query, sub.query); }
+      for (const [k, v] of Object.entries(sub.query)) if (!(k in ev.query)) ev.query[k] = v;
       if (ev.status == null && sub.status != null) ev.status = sub.status;
       if (ev.latencyMs == null && sub.latencyMs != null) ev.latencyMs = sub.latencyMs;
       if (!ev.requestId && sub.requestId) ev.requestId = sub.requestId;
@@ -417,7 +422,7 @@
   }
 
   function isInteresting(ev) {
-    return ev.method || ev.status != null || ev.config || ev.eapReq || ev.eapResp || ev.apple || Object.keys(ev.query).length;
+    return ev.method || ev.status != null || ev.config || ev.eapReq || ev.eapResp || ev.apple || ev.requestId || Object.keys(ev.query).length;
   }
 
   function hasResponse(ev) { return ev.status != null || ev.config || ev.eapResp || (ev.apple && ev.apple.status != null) || ev.respBody; }

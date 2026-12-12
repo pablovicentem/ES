@@ -20,6 +20,8 @@ import time
 import uuid
 from pathlib import Path
 
+from credential_store import CredentialError, CredentialStore
+
 DATA_DIR = Path(os.environ.get("ESLENS_DATA_DIR", Path(__file__).parent / "data"))
 SOURCES_FILE = DATA_DIR / "sources.json"
 CACHE_DIR = DATA_DIR / "cache"
@@ -85,11 +87,15 @@ def validate_source(data: dict) -> dict:
 
 
 class SourceManager:
-    def __init__(self):
+    def __init__(self, credentials=None):
         self._lock = threading.Lock()
         self._connection_lock = threading.RLock()
+        self._live_lock = threading.RLock()
         self._jobs = {}
         self._listing = {}
+        self._live_versions = {}
+        self._disconnected = set()
+        self.credentials = credentials if credentials is not None else CredentialStore()
         CONTROL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(CONTROL_DIR, 0o700)
 
@@ -115,7 +121,60 @@ class SourceManager:
         return dict(src, id=sid)
 
     def list(self) -> list:
-        return [dict(s, id=k, connected=self.connected(dict(s, id=k))) for k, s in self._load().items()]
+        return [dict(s, id=k, connected=self.connected(dict(s, id=k)),
+                     credential_store_available=self.credentials.available) for k, s in self._load().items()]
+
+    @staticmethod
+    def _credential_account(sid: str, kind: str) -> str:
+        return f"{sid}:{kind}"
+
+    def _forget_locked(self, sid: str, source: dict, kinds: list) -> None:
+        saved = source.get("saved_passwords", {}).copy()
+        for kind in kinds:
+            if saved.get(kind):
+                self.credentials.delete(self._credential_account(sid, kind))
+                saved.pop(kind)
+        source["saved_passwords"] = saved
+
+    def forget_credentials(self, sid: str) -> None:
+        with self._lock:
+            sources = self._load()
+            if sid not in sources:
+                raise SourceError("Fuente no encontrada")
+            self._forget_locked(sid, sources[sid], ["target", "jump"])
+            self._save(sources)
+
+    def connect_with_credentials(self, src: dict, password: str, jump_password: str, remember: bool) -> None:
+        supplied_target, supplied_jump = bool(password), bool(jump_password)
+        if remember and self.connected(src):
+            raise SourceError("Desconecta antes de guardar o cambiar las contraseñas")
+        if remember and not self.credentials.available:
+            raise SourceError("El almacén seguro solo está disponible en macOS")
+        saved = src.get("saved_passwords", {})
+        if src["auth"] == "password" and not password and saved.get("target"):
+            password = self.credentials.get(self._credential_account(src["id"], "target"))
+        if src.get("jump") and src.get("jump_auth", "key") == "password" and not jump_password and saved.get("jump"):
+            jump_password = self.credentials.get(self._credential_account(src["id"], "jump"))
+        self.connect(src, password, jump_password)
+        if remember:
+            with self._lock:
+                sources = self._load()
+                if src["id"] not in sources:
+                    raise SourceError("Conectado, pero la fuente ya no existe y no se guardaron las contraseñas")
+                stored = sources[src["id"]]
+                if any(stored.get(k) != src.get(k) for k in ("host", "user", "port", "auth", "jump", "jump_auth")):
+                    raise SourceError("Conectado, pero la fuente ha cambiado y no se guardaron las contraseñas")
+                flags = stored.get("saved_passwords", {}).copy()
+                for kind, value, enabled in (("target", password, supplied_target and src["auth"] == "password"),
+                                             ("jump", jump_password, supplied_jump and bool(src.get("jump")) and src.get("jump_auth") == "password")):
+                    if value and enabled:
+                        try:
+                            self.credentials.put(self._credential_account(src["id"], kind), value)
+                        except CredentialError as exc:
+                            raise CredentialError(f"Conectado, pero no se pudieron guardar todas las contraseñas: {exc}")
+                        flags[kind] = True
+                        stored["saved_passwords"] = flags.copy()
+                        self._save(sources)
 
     def save(self, data: dict) -> dict:
         src = validate_source(data)
@@ -125,7 +184,18 @@ class SourceManager:
             if sid:
                 if sid not in sources:
                     raise SourceError("Fuente no encontrada")
-                self.disconnect(dict(sources[sid], id=sid))
+                previous = sources[sid]
+                self.disconnect(dict(previous, id=sid))
+                forget = []
+                if any(previous.get(k) != src.get(k) for k in ("host", "port", "user", "auth")):
+                    forget.append("target")
+                if any(previous.get(k, "key" if k == "jump_auth" else "") != src.get(k) for k in ("jump", "jump_auth")):
+                    forget.append("jump")
+                self._forget_locked(sid, previous, forget)
+                if any(previous.get(k) != src.get(k) for k in ("host", "port", "user", "jump")):
+                    with self._live_lock:
+                        self._live_versions.pop(sid, None)
+                src["saved_passwords"] = previous.get("saved_passwords", {})
             else:
                 sid = uuid.uuid4().hex[:12]
             sources[sid] = src
@@ -138,6 +208,9 @@ class SourceManager:
             if sid not in sources:
                 raise SourceError("Fuente no encontrada")
             self.disconnect(dict(sources[sid], id=sid))
+            self._forget_locked(sid, sources[sid], ["target", "jump"])
+            with self._live_lock:
+                self._live_versions.pop(sid, None)
             del sources[sid]
             self._save(sources)
 
@@ -216,6 +289,7 @@ class SourceManager:
     def connect(self, src: dict, password: str = None, jump_password: str = None) -> None:
         with self._connection_lock:
             if self.connected(src):
+                self._disconnected.discard(src["id"])
                 return
             if src["auth"] == "password" and not password:
                 raise SourceError("Esta fuente necesita la contraseña del servidor final")
@@ -231,6 +305,7 @@ class SourceManager:
                 if jump_with_password:
                     self._disconnect_jump(src)
                 raise
+            self._disconnected.discard(src["id"])
 
     def _disconnect_jump(self, src: dict) -> None:
         args, target = self._jump_args(src, "no")
@@ -239,6 +314,7 @@ class SourceManager:
 
     def disconnect(self, src: dict) -> None:
         with self._connection_lock:
+            self._disconnected.add(src["id"])
             try:
                 subprocess.run(self._args(src, "no") + ["-O", "exit", f"{src['user']}@{src['host']}"],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
@@ -249,9 +325,14 @@ class SourceManager:
     def _ensure(self, src: dict) -> None:
         if self.connected(src):
             return
-        if src["auth"] == "password" or (src.get("jump") and src.get("jump_auth", "key") == "password"):
+        if src["id"] in self._disconnected:
+            raise SourceError("Sesión SSH desconectada: vuelve a conectar manualmente")
+        target_needs_password = src["auth"] == "password"
+        jump_needs_password = src.get("jump") and src.get("jump_auth", "key") == "password"
+        saved = src.get("saved_passwords", {})
+        if (target_needs_password and not saved.get("target")) or (jump_needs_password and not saved.get("jump")):
             raise SourceError("Sesión SSH cerrada: vuelve a conectar con tu contraseña")
-        self.connect(src)
+        self.connect_with_credentials(src, None, None, False)
 
     def _run(self, src: dict, command: str, timeout=CMD_TIMEOUT) -> str:
         self._ensure(src)
@@ -263,9 +344,11 @@ class SourceManager:
 
     # ---------- remote files ----------
     @staticmethod
-    def _stat_cmd(expr: str) -> str:
+    def _stat_cmd(expr: str, include_device: bool = False) -> str:
         """`expr` must already be shell-safe ("$f" or a shlex-quoted path). GNU stat, then BSD stat."""
-        return f"s=$(stat -c '%i %s %Y' -- {expr} 2>/dev/null || stat -f '%i %z %m' -- {expr} 2>/dev/null)"
+        gnu = "%d %i %s %Y" if include_device else "%i %s %Y"
+        bsd = "%d %i %z %m" if include_device else "%i %z %m"
+        return f"s=$(stat -c '{gnu}' -- {expr} 2>/dev/null || stat -f '{bsd}' -- {expr} 2>/dev/null)"
 
     def _matches(self, src: dict, rpath: str) -> bool:
         d, b = os.path.split(rpath)
@@ -280,7 +363,7 @@ class SourceManager:
         for p in src["paths"]:
             d, pat = os.path.split(p)
             parts.append(f"( cd -- {shlex.quote(d)} 2>/dev/null && for f in {pat}; do [ -f \"$f\" ] || continue; "
-                         f"{self._stat_cmd(chr(34) + '$f' + chr(34))}; [ -n \"$s\" ] && printf '%s\\t%s\\n' \"$s\" \"$PWD/$f\"; done )")
+                         f"{self._stat_cmd(chr(34) + '$f' + chr(34), include_device=True)}; [ -n \"$s\" ] && printf '%s\\t%s\\n' \"$s\" \"$PWD/$f\"; done )")
         out = self._run(src, "; ".join(parts) + "; true")
         files, seen = [], set()
         for line in out.splitlines():
@@ -288,12 +371,56 @@ class SourceManager:
                 continue
             meta, path = line.split("\t", 1)
             bits = meta.split()
-            if len(bits) != 3 or path in seen or not self._matches(src, path):
+            if len(bits) != 4 or path in seen or not self._matches(src, path):
                 continue
             seen.add(path)
-            files.append({"path": path, "inode": bits[0], "size": int(bits[1]), "mtime": int(bits[2])})
+            files.append({"path": path, "device": bits[0], "inode": bits[1], "size": int(bits[2]), "mtime": int(bits[3])})
         files.sort(key=lambda f: (-f["mtime"], f["path"]))
         return files
+
+    def _live_files(self, src: dict) -> list:
+        with self._live_lock:
+            files = self.remote_files(src)
+            sid = src["id"]
+            previous = self._live_versions.get(sid, {})
+            current = {}
+            for f in files:
+                key = (f["device"], f["inode"])
+                old = current.get(key) or previous.get(key)
+                generation = old["generation"] if old and f["size"] >= old["size"] else uuid.uuid4().hex[:16]
+                current[key] = {"size": f["size"], "generation": generation}
+                f["generation"] = generation
+            self._live_versions[sid] = current
+            return files
+
+    def live_file(self, sid: str, device: str, inode: str, generation: str, snapshot_size: int):
+        if (not re.fullmatch(r"[0-9]+", device or "") or not re.fullmatch(r"[0-9]+", inode or "")
+                or not re.fullmatch(r"[a-f0-9]{16}", generation or "") or snapshot_size < 0):
+            raise SourceError("Fichero remoto inválido")
+        src = self.get(sid)
+        matches = [f for f in self._live_files(src) if f["device"] == device and f["inode"] == inode]
+        if not matches:
+            raise SourceError("El fichero remoto ya no está disponible en las rutas configuradas")
+        remote = matches[0]
+        if remote["generation"] != generation:
+            raise SourceError("El fichero remoto se ha truncado o sustituido; vuelve a analizarlo")
+        if remote["size"] < snapshot_size:
+            raise SourceError("El fichero remoto se ha truncado; vuelve a analizarlo")
+        self._run(src, f"test -r {shlex.quote(remote['path'])}")
+        return src, remote
+
+    def open_live_range(self, src: dict, remote: dict, snapshot_size: int, start: int, length: int, stderr):
+        path = shlex.quote(remote["path"])
+        stat = self._stat_cmd(path, include_device=True)
+        command = (f"{stat}; set -- $s; "
+                   f'[ "$1" = {shlex.quote(remote["device"])} ] && [ "$2" = {shlex.quote(remote["inode"])} ] '
+                   f'&& [ "$3" -ge {snapshot_size} ] '
+                   f'&& [ -r {path} ] || exit 1; '
+                   f"tail -c +{start + 1} -- {path} | head -c {length}")
+        self._ensure(src)
+        return subprocess.Popen(self._args(src, "no") + ["-o", "BatchMode=yes",
+                                f"{src['user']}@{src['host']}", command],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr)
 
     # ---------- local cache ----------
     def _cache_dir(self, sid: str) -> Path:
@@ -336,7 +463,7 @@ class SourceManager:
     def status(self, sid: str) -> dict:
         """Remote listing merged with what is cached locally."""
         src = self.get(sid)
-        remote = self.remote_files(src)
+        remote = self._live_files(src)
         idx = self._index(sid)
         by_path = {}
         for name, m in idx.items():
@@ -427,13 +554,14 @@ class SourceManager:
                         p = subprocess.Popen(self._args(src, "no") + ["-o", "BatchMode=yes", f"{src['user']}@{src['host']}", cmd],
                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
                         got = 0
-                        while True:
-                            chunk = p.stdout.read(CHUNK)
-                            if not chunk:
-                                break
-                            fh.write(chunk)
-                            got += len(chunk)
-                            job["bytes"] += len(chunk)
+                        with p.stdout:
+                            while True:
+                                chunk = p.stdout.read(CHUNK)
+                                if not chunk:
+                                    break
+                                fh.write(chunk)
+                                got += len(chunk)
+                                job["bytes"] += len(chunk)
                         p.wait()
                         if p.returncode != 0:
                             err.seek(0)
@@ -444,6 +572,6 @@ class SourceManager:
                 job["files"].append({"path": rpath, "cache": name, "size": local, "gz": gz, "url": f"/api/cache/{sid}/{name}",
                                      "name": f"{src['name']}:{rpath}"})
             job["status"] = "done"
-        except (SourceError, subprocess.SubprocessError, OSError) as exc:
+        except (SourceError, CredentialError, subprocess.SubprocessError, OSError) as exc:
             job["status"] = "error"
             job["error"] = str(exc)
