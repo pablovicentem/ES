@@ -60,7 +60,7 @@ ficheros que coincidan con las rutas configuradas.
 Requisitos: **Python ≥ 3.9**. No hay dependencias externas.
 
 ```bash
-# 1. Crea tu usuario (pide la contraseña, mínimo 12 caracteres)
+# 1. Crea tu usuario (pide un PIN de 4 cifras o una contraseña de al menos 12 caracteres)
 python3 manage_users.py add <usuario>
 
 # 2. Arranca el servidor
@@ -77,6 +77,8 @@ Opciones del servidor:
 | `--secure-cookies` | Forzar cookie `Secure` cuando hay un proxy HTTPS delante |
 
 > Si expones la herramienta fuera de tu equipo, usa siempre HTTPS (`--cert/--key` o un proxy inverso).
+> Un PIN de 4 cifras es fácil de adivinar: úsalo sólo en un entorno local o de confianza.
+> Para acceso por red, utiliza una contraseña larga y protección adicional de acceso.
 
 ### Gestión de usuarios
 

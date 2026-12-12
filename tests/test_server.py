@@ -5,12 +5,14 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _DATA = tempfile.TemporaryDirectory()
 os.environ["ESLENS_DATA_DIR"] = _DATA.name
 
 import server  # noqa: E402  (data dir must be set before import)
 import ssh_sources  # noqa: E402
+from manage_users import ask_password
 from auth_store import UserStore, hash_password, verify_password
 
 PASSWORD = "Sup3rSecretPass!"
@@ -22,6 +24,20 @@ class AuthStoreTest(unittest.TestCase):
         self.assertTrue(verify_password(PASSWORD, h))
         self.assertFalse(verify_password("nope", h))
         self.assertFalse(verify_password(PASSWORD, "garbage"))
+
+    def test_password_prompt_accepts_pin_and_long_password(self):
+        for password in ("0042", PASSWORD):
+            with self.subTest(password=password), patch("manage_users.getpass.getpass", side_effect=[password, password]):
+                self.assertEqual(ask_password(), password)
+
+    def test_password_prompt_rejects_short_non_pin_and_mismatch(self):
+        for password in ("123", "12345", "12ab", "１２３４"):
+            with self.subTest(password=password), patch("manage_users.getpass.getpass", return_value=password):
+                with self.assertRaises(SystemExit):
+                    ask_password()
+        with patch("manage_users.getpass.getpass", side_effect=["0042", "0043"]):
+            with self.assertRaises(SystemExit):
+                ask_password()
 
 
 class ServerTest(unittest.TestCase):
@@ -79,6 +95,15 @@ class ServerTest(unittest.TestCase):
         resp, _ = self.req("GET", "/app/", headers={"Cookie": cookie})
         self.assertEqual(resp.status, 200)
         self.assertIn("script-src 'self'", resp.getheader("Content-Security-Policy"))
+
+    def test_login_with_four_digit_pin(self):
+        with patch("manage_users.getpass.getpass", side_effect=["0042", "0042"]):
+            self.store.set_password("pin-user", ask_password(), create=True)
+        try:
+            self.assertEqual(self.login("pin-user", "0042")[0], 200)
+            self.assertEqual(self.login("pin-user", "42")[0], 401)
+        finally:
+            self.store.delete("pin-user")
 
     def test_wrong_password_and_rate_limit(self):
         for _ in range(server.MAX_FAILS):

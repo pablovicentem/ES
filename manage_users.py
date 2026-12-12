@@ -19,8 +19,8 @@ MIN_PASSWORD = 12
 
 def ask_password() -> str:
     pw = getpass.getpass("Contraseña: ")
-    if len(pw) < MIN_PASSWORD:
-        sys.exit(f"La contraseña debe tener al menos {MIN_PASSWORD} caracteres")
+    if not re.fullmatch(r"[0-9]{4}", pw) and len(pw) < MIN_PASSWORD:
+        sys.exit(f"Usa un PIN de 4 cifras o una contraseña de al menos {MIN_PASSWORD} caracteres")
     if getpass.getpass("Repite la contraseña: ") != pw:
         sys.exit("Las contraseñas no coinciden")
     return pw
